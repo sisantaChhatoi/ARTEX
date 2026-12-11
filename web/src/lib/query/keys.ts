@@ -1,7 +1,45 @@
+import type { FindingQuery, InterceptApprovalFilter } from "@/lib/types";
+
 export const queryKeys = {
   agents: () => ["agents"] as const,
   mcpServers: () => ["mcpServers"] as const,
   mcpTools: (id: number) => ["mcpTools", id] as const,
   resourceVisibilityOf: (kind: string) => ["resourceVisibility", kind] as const,
   resourceVisibility: (kind: string, id: number) => ["resourceVisibility", kind, id] as const,
+  assetCounts: (taskId = "") => ["assetCounts", taskId] as const,
+  chatStatus: (taskId: string) => ["chatStatus", taskId] as const,
+  explorationGraph: (task?: string) => ["explorationGraph", task] as const,
+  findings: (task?: string, company?: string) => ["findings", task, company] as const,
+  findingsPage: (q: Partial<FindingQuery>) => ["findingsPage", q] as const,
+  intents: (task?: string) => ["intents", task] as const,
+  interceptGetOne: (id: number) => ["interceptGetOne", id] as const,
+  interceptHistoryPage: (page: number, size: number, filter: InterceptApprovalFilter) =>
+    ["interceptHistoryPage", page, size, filter] as const,
+  interceptPending: () => ["interceptPending"] as const,
+  interceptTaskPage: (taskId: string, page: number, size: number, filter: InterceptApprovalFilter) =>
+    ["interceptTaskPage", taskId, page, size, filter] as const,
+  interceptTaskPendingSummary: (taskId: string) => ["interceptTaskPendingSummary", taskId] as const,
+  llmProfiles: () => ["llmProfiles"] as const,
+  report: (task?: string) => ["report", task] as const,
+  searchTaskAssets: (taskId: string, dsl: string, type: string, limit: number, offset: number) =>
+    ["searchTaskAssets", taskId, dsl, type, limit, offset] as const,
+  stats: (task?: string) => ["stats", task] as const,
+  taskAssetRefs: (taskId: string, assetId: number) => ["taskAssetRefs", taskId, assetId] as const,
+  taskAssets: (taskId: string, type: string, limit: number, offset: number) =>
+    ["taskAssets", taskId, type, limit, offset] as const,
+  taskConstraints: (id: string) => ["taskConstraints", id] as const,
+  taskCoverage: (id: string) => ["taskCoverage", id] as const,
+  taskCoverageFrontier: (id: string, limit = 50) => ["taskCoverageFrontier", id, limit] as const,
+  taskCoverageGraph: (id: string) => ["taskCoverageGraph", id] as const,
+  taskCredentials: (id: string) => ["taskCredentials", id] as const,
+  task: (id: string) => ["task", id] as const,
+  taskEgress: (id: string) => ["taskEgress", id] as const,
+  taskGoals: (id: string) => ["taskGoals", id] as const,
+  taskIntentAssets: (taskId: string) => ["taskIntentAssets", taskId] as const,
+  taskInterceptRules: (id: string) => ["taskInterceptRules", id] as const,
+  taskLLMResolution: (id: string) => ["taskLLMResolution", id] as const,
+  taskScope: (id: string) => ["taskScope", id] as const,
+  tokensByModel: (task: string) => ["tokensByModel", task] as const,
+  tokenStats: (task?: string) => ["tokenStats", task] as const,
+  workspaceList: (path = "") => ["workspaceList", path] as const,
 };
