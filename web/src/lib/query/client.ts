@@ -38,7 +38,7 @@ export async function writeQueryData<T>(
   await writeQueriesData(client, { queryKey, exact: true }, updater, options);
 }
 
-async function writeQueriesData<T>(
+export async function writeQueriesData<T>(
   client: QueryClient,
   filters: QueryFilters,
   updater: Updater<T | undefined, T | undefined>,

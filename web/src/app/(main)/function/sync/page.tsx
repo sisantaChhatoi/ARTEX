@@ -2,6 +2,7 @@
 
 import * as React from "react";
 
+import { type UseMutationResult, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertCircleIcon, CheckCircle2Icon, DownloadIcon, PlugZapIcon, RefreshCwIcon, SearchIcon } from "lucide-react";
 import { toast } from "sonner";
 
@@ -15,6 +16,10 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
+import { refreshQueries } from "@/lib/query/client";
+import { queryKeys } from "@/lib/query/keys";
+import { useReadState } from "@/lib/query/use-fresh-read";
+import { useQueryErrorToast } from "@/lib/query/use-query-error-toast";
 import type { SSProject, SSTask } from "@/lib/types";
 
 import { type Dimension, initialSyncWorkbenchState, syncWorkbenchReducer } from "./_state/sync-workbench.reducer";
@@ -53,30 +58,46 @@ export default function AssetSyncPage() {
   );
 }
 
+type SyncMutation = UseMutationResult<Awaited<ReturnType<typeof api.ssSync>>, Error, Parameters<typeof api.ssSync>[0]>;
+
 function ScopeSentryPanel() {
-  const [status, setStatus] = React.useState<SSStatus | null>(null);
-  const [loadingStatus, setLoadingStatus] = React.useState(true);
+  const queryClient = useQueryClient();
+  const statusQuery = useQuery({
+    queryKey: queryKeys.ssStatus(),
+    queryFn: () => api.ssStatus(),
+  });
+  const status: SSStatus | null = statusQuery.data ?? null;
+  const statusRead = useReadState(queryKeys.ssStatus());
+  const statusFresh = statusRead.fresh;
+  const source = sourceIdentity(status?.url ?? "");
+  const loadingStatus = statusQuery.isFetching;
 
-  const loadStatus = React.useCallback(() => {
-    setLoadingStatus(true);
-    api
-      .ssStatus()
-      .then(setStatus)
-      .catch((e) => toast.error(t("Failed to read data source status: {error}", { error: e.message })))
-      .finally(() => setLoadingStatus(false));
-  }, []);
+  const ready = statusRead.seen && !!status && status.exists && status.configured && status.enabled;
 
-  React.useEffect(() => {
-    loadStatus();
-  }, [loadStatus]);
-
-  const ready = !!status && status.exists && status.configured && status.enabled;
+  const sync = useMutation({
+    mutationFn: api.ssSync,
+    onSuccess: (r) => {
+      const total = Object.values(r.synced ?? {}).reduce((a, b) => a + b, 0);
+      toast.success(t("Sync finished; {count} assets ingested in total", { count: total }));
+    },
+    onError: (e) => toast.error(t("Sync failed: {error}", { error: e.message })),
+  });
 
   return (
     <div className="space-y-4">
-      <DataSourceCard status={status} loading={loadingStatus} onChanged={loadStatus} />
+      <DataSourceCard
+        ready={statusFresh}
+        status={status}
+        loading={loadingStatus}
+        onRefresh={() => void refreshQueries(queryClient, { queryKey: queryKeys.ssStatus(), exact: true })}
+        onChanged={() => {
+          void refreshQueries(queryClient, { queryKey: queryKeys.ssStatus(), exact: true });
+          void queryClient.resetQueries({ queryKey: queryKeys.ssProjectsAll() });
+          void queryClient.resetQueries({ queryKey: queryKeys.ssTasksAll() });
+        }}
+      />
       {ready ? (
-        <SyncWorkbench />
+        <SyncWorkbench key={source} source={source} confirmed={statusFresh && !statusQuery.isFetching} sync={sync} />
       ) : (
         <Card>
           <CardContent className="py-8 text-center text-muted-foreground text-sm">
@@ -91,48 +112,50 @@ function ScopeSentryPanel() {
 // ── Data source status card ─────────────────────────────────────────────────────────────
 
 function DataSourceCard({
+  ready,
   status,
   loading,
   onChanged,
+  onRefresh,
 }: {
+  ready: boolean;
   status: SSStatus | null;
   loading: boolean;
   onChanged: () => void;
+  onRefresh: () => void;
 }) {
   const [url, setUrl] = React.useState("");
   const [apiKey, setApiKey] = React.useState("");
-  const [busy, setBusy] = React.useState(false);
 
   React.useEffect(() => {
     if (status?.url) setUrl(status.url);
   }, [status?.url]);
 
-  const create = async () => {
-    setBusy(true);
-    try {
-      await api.ssDatasource({});
+  const createMutation = useMutation({
+    mutationFn: () => api.ssDatasource({}),
+    onSuccess: () => {
       toast.success(t("ScopeSentry data source created; fill in the URL and key"));
       onChanged();
-    } catch (e) {
-      toast.error(t("Create failed: {error}", { error: (e as Error).message }));
-    } finally {
-      setBusy(false);
-    }
-  };
+    },
+    onError: (e) => toast.error(t("Create failed: {error}", { error: e.message })),
+  });
 
-  const save = async () => {
-    if (!url.trim()) return toast.error(t("Please enter the MCP URL"));
-    setBusy(true);
-    try {
-      const r = await api.ssDatasource({ url: url.trim(), api_key: apiKey.trim() });
+  const saveMutation = useMutation({
+    mutationFn: () => api.ssDatasource({ url: url.trim(), api_key: apiKey.trim() }),
+    onSuccess: (r) => {
       toast.success(r.enabled ? t("Data source saved and enabled") : t("Saved (enable conditions not yet met)"));
       setApiKey("");
       onChanged();
-    } catch (e) {
-      toast.error(t("Save failed: {error}", { error: (e as Error).message }));
-    } finally {
-      setBusy(false);
-    }
+    },
+    onError: (e) => toast.error(t("Save failed: {error}", { error: e.message })),
+  });
+
+  const busy = createMutation.isPending || saveMutation.isPending;
+  const create = () => createMutation.mutate();
+  const save = () => {
+    if (!ready) return;
+    if (!url.trim()) return toast.error(t("Please enter the MCP URL"));
+    saveMutation.mutate();
   };
 
   return (
@@ -142,7 +165,7 @@ function DataSourceCard({
           <PlugZapIcon className="size-4" /> {t("Data source status")}
           <StatusBadge status={status} loading={loading} />
         </CardTitle>
-        <Button variant="ghost" size="sm" onClick={onChanged} disabled={loading}>
+        <Button variant="ghost" size="sm" onClick={onRefresh} disabled={loading}>
           <RefreshCwIcon className={loading ? "size-4 animate-spin" : "size-4"} /> {t("Refresh")}
         </Button>
       </CardHeader>
@@ -184,7 +207,7 @@ function DataSourceCard({
               </div>
             </div>
             <div className="flex items-center gap-2">
-              <Button onClick={save} disabled={busy}>
+              <Button onClick={save} disabled={busy || !ready}>
                 {t("Save & enable")}
               </Button>
               {status.enabled && status.tools.length > 0 && (
@@ -220,56 +243,73 @@ function StatusBadge({ status, loading }: { status: SSStatus | null; loading: bo
 
 // ── Sync workbench (project / task dimension) ────────────────────────────────────────────────
 
-function SyncWorkbench() {
+function sourceIdentity(url: string) {
+  try {
+    const parsed = new URL(url);
+    parsed.username = "";
+    parsed.password = "";
+    parsed.search = "";
+    return parsed.toString();
+  } catch {
+    return url ? "unparsed" : "";
+  }
+}
+
+function SyncWorkbench({ source, confirmed, sync }: { source: string; confirmed: boolean; sync: SyncMutation }) {
   const [state, dispatch] = React.useReducer(syncWorkbenchReducer, initialSyncWorkbenchState);
   const { dimension, search } = state.browse;
   const { page, size } = state.pagination;
-  const { projects, tasks, loading } = state.list;
   const { assetTypes, createCompany } = state.options;
-  const syncing = state.requests.sync.pending;
-  const result = state.syncResult;
   const selected = state.selection;
 
-  const load = React.useCallback(() => {
-    dispatch({ type: "listLoadStarted" });
-    const fn =
-      dimension === "project"
-        ? api.ssProjects(page, size, search).then((r) => dispatch({ type: "projectsLoaded", projects: r.projects }))
-        : api.ssTasks(page, size, search).then((r) => dispatch({ type: "tasksLoaded", tasks: r }));
-    fn.catch((e) => toast.error(t("Failed to load the list: {error}", { error: e.message }))).finally(() =>
-      dispatch({ type: "listLoadFinished" }),
-    );
-  }, [dimension, page, size, search]);
-
-  React.useEffect(() => {
-    load();
-  }, [load]);
+  const projectsQuery = useQuery({
+    queryKey: queryKeys.ssProjects(page, size, search, source),
+    queryFn: () => api.ssProjects(page, size, search),
+    select: (r) => r.projects,
+    enabled: dimension === "project",
+  });
+  const tasksQuery = useQuery({
+    queryKey: queryKeys.ssTasks(page, size, search, source),
+    queryFn: () => api.ssTasks(page, size, search),
+    enabled: dimension === "task",
+  });
+  const projects = projectsQuery.data ?? [];
+  const tasks = tasksQuery.data ?? [];
+  const listQuery = dimension === "project" ? projectsQuery : tasksQuery;
+  useQueryErrorToast(listQuery, (message) => t("Failed to load the list: {error}", { error: message }));
+  const listReady = listQuery.isSuccess && !listQuery.isPlaceholderData && !listQuery.isFetching;
+  const loading = listQuery.isFetching;
+  const load = () => {
+    dispatch({ type: "selection/cleared" });
+    void listQuery.refetch();
+  };
 
   const rows = dimension === "project" ? projects : tasks;
   const idOf = (row: SSProject | SSTask) => (dimension === "project" ? (row as SSProject).id : (row as SSTask).name);
+  const listData = listQuery.data;
+  React.useEffect(() => {
+    if (!listData) return;
+    const keep =
+      dimension === "project" ? (listData as SSProject[]).map((p) => p.id) : (listData as SSTask[]).map((t) => t.name);
+    dispatch({ type: "selection/pruned", keep });
+  }, [dimension, listData]);
 
   const chosenTypes = ASSET_TYPES.filter((t) => assetTypes[t.key]).map((t) => t.key);
 
-  const runSync = async () => {
+  const syncing = sync.isPending;
+  const result = sync.data ?? null;
+
+  const runSync = () => {
+    if (!confirmed || !listReady) return;
     if (selected.size === 0)
       return toast.error(dimension === "project" ? t("Select at least one project") : t("Select at least one task"));
     if (chosenTypes.length === 0) return toast.error(t("Select at least one asset type"));
-    dispatch({ type: "syncStarted" });
-    try {
-      const r = await api.ssSync({
-        dimension,
-        targets: [...selected],
-        asset_types: chosenTypes,
-        create_company: dimension === "project" ? createCompany : false,
-      });
-      dispatch({ type: "syncSucceeded", result: r });
-      const total = Object.values(r.synced ?? {}).reduce((a, b) => a + b, 0);
-      toast.success(t("Sync finished; {count} assets ingested in total", { count: total }));
-    } catch (e) {
-      toast.error(t("Sync failed: {error}", { error: (e as Error).message }));
-    } finally {
-      dispatch({ type: "request/finished", key: "sync" });
-    }
+    sync.mutate({
+      dimension,
+      targets: [...selected],
+      asset_types: chosenTypes,
+      create_company: dimension === "project" ? createCompany : false,
+    });
   };
 
   const renderRows = () => {
@@ -389,7 +429,7 @@ function SyncWorkbench() {
               onKeyDown={(e) => {
                 if (e.key === "Enter") {
                   dispatch({ type: "searchSubmitted" });
-                  load();
+                  void listQuery.refetch();
                 }
               }}
             />
@@ -399,7 +439,7 @@ function SyncWorkbench() {
           </Button>
           <div className="flex-1" />
           <span className="text-muted-foreground text-xs">{t("{count} selected", { count: selected.size })}</span>
-          <Button onClick={runSync} disabled={syncing || selected.size === 0}>
+          <Button onClick={runSync} disabled={syncing || selected.size === 0 || !listReady || !confirmed}>
             <DownloadIcon className={syncing ? "size-4 animate-pulse" : "size-4"} /> {t("Sync selected")}
           </Button>
         </div>
