@@ -2,6 +2,7 @@
 
 import * as React from "react";
 
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { LibraryIcon, PlusIcon, SaveIcon, Settings2Icon, Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 
@@ -44,8 +45,15 @@ import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
+import { writeQueryData } from "@/lib/query/client";
+import { queryKeys } from "@/lib/query/keys";
+import { useFreshRead } from "@/lib/query/use-fresh-read";
 import type { AssetInterceptRuleInput, TaskTemplate } from "@/lib/types";
 import { cn } from "@/lib/utils";
+
+type TemplateInput = Parameters<typeof api.createTaskTemplate>[0];
+
+const NO_TEMPLATES: TaskTemplate[] = [];
 
 export type TaskTemplateDrafts = {
   newDraft: TemplateDraft | null;
@@ -76,18 +84,15 @@ function TaskTemplateManager({
   const [state, dispatch] = React.useReducer(taskTemplateManagerReducer, initialTaskTemplateManagerState);
   const { selectedID, draft } = state.editor;
   const activeSeed = React.useRef("");
-  const { categories, deleteOpen } = state;
-  const saving = state.requests.save.pending;
-  const deleting = state.requests.delete.pending;
+  const { deleteOpen } = state;
   const wasOpen = React.useRef(false);
 
-  React.useEffect(() => {
-    if (!open) return;
-    api
-      .taskCategories()
-      .then((loaded) => dispatch({ type: "categoriesLoaded", categories: loaded }))
-      .catch(() => dispatch({ type: "categoriesLoaded", categories: [] }));
-  }, [open]);
+  const categories =
+    useQuery({
+      queryKey: queryKeys.taskCategories(),
+      queryFn: api.taskCategories,
+      enabled: open,
+    }).data ?? [];
 
   React.useEffect(() => {
     if (open && !wasOpen.current) {
@@ -136,7 +141,48 @@ function TaskTemplateManager({
     if (drafts.current.newDraft) dispatch({ type: "draftChanged", patch: drafts.current.newDraft });
   };
 
-  async function save() {
+  const saveMutation = useMutation({
+    mutationFn: ({
+      id,
+      input,
+    }: {
+      id: number | null;
+      input: TemplateInput;
+      submitted: typeof state.editor;
+      submittedSeed: string;
+    }) => (id == null ? api.createTaskTemplate(input) : api.updateTaskTemplate(id, input)),
+    onSuccess: (template, { id, submitted, submittedSeed }) => {
+      if (id == null) {
+        if (submittedSeed) {
+          if (drafts.current.seedDraft?.key === submittedSeed && drafts.current.seedDraft.draft === submitted.draft)
+            drafts.current.seedDraft = null;
+        } else if (drafts.current.newDraft === submitted.draft) drafts.current.newDraft = null;
+        onCreated(template);
+        dispatch({ type: "templateCreated", template, submitted });
+        toast.success(t("Template created"));
+      } else {
+        onUpdated(template);
+        dispatch({ type: "templateUpdated", template, submitted });
+        toast.success(t("Template updated"));
+      }
+    },
+    onError: (error) => toast.error(t("Save failed: {error}", { error: error.message })),
+  });
+
+  const removeMutation = useMutation({
+    mutationFn: (id: number) => api.deleteTaskTemplate(id),
+    onSuccess: (_, id) => {
+      onDeleted(id);
+      dispatch({ type: "templateDeleted", id, templates });
+      toast.success(t("Template deleted"));
+    },
+    onError: (error) => toast.error(t("Delete failed: {error}", { error: error.message })),
+  });
+
+  const saving = saveMutation.isPending;
+  const deleting = removeMutation.isPending;
+
+  function save() {
     const input = {
       name: draft.name.trim(),
       description: draft.description.trim(),
@@ -153,45 +199,12 @@ function TaskTemplateManager({
     const submitted = state.editor;
     const submittedSeed = activeSeed.current;
     stashDraft();
-    dispatch({ type: "request/started", key: "save" });
-    try {
-      if (selectedID == null) {
-        const created = await api.createTaskTemplate(input);
-        // A pending save must not clear a different or subsequently edited draft.
-        if (submittedSeed) {
-          if (drafts.current.seedDraft?.key === submittedSeed && drafts.current.seedDraft.draft === submitted.draft)
-            drafts.current.seedDraft = null;
-        } else if (drafts.current.newDraft === submitted.draft) drafts.current.newDraft = null;
-        onCreated(created);
-        dispatch({ type: "templateCreated", template: created, submitted });
-        toast.success(t("Template created"));
-      } else {
-        const updated = await api.updateTaskTemplate(selectedID, input);
-        onUpdated(updated);
-        dispatch({ type: "templateUpdated", template: updated, submitted });
-        toast.success(t("Template updated"));
-      }
-    } catch (error) {
-      toast.error(t("Save failed: {error}", { error: (error as Error).message }));
-    } finally {
-      dispatch({ type: "request/finished", key: "save" });
-    }
+    saveMutation.mutate({ id: selectedID, input, submitted, submittedSeed });
   }
 
-  async function remove() {
+  function remove() {
     if (selectedID == null) return;
-    const deletedID = selectedID;
-    dispatch({ type: "request/started", key: "delete" });
-    try {
-      await api.deleteTaskTemplate(deletedID);
-      onDeleted(deletedID);
-      dispatch({ type: "templateDeleted", id: deletedID, templates });
-      toast.success(t("Template deleted"));
-    } catch (error) {
-      toast.error(t("Delete failed: {error}", { error: (error as Error).message }));
-    } finally {
-      dispatch({ type: "request/finished", key: "delete" });
-    }
+    removeMutation.mutate(selectedID);
   }
 
   let saveLabel = saving ? t("Saving") : t("Save changes");
@@ -323,7 +336,7 @@ function TaskTemplateManager({
             <Button type="button" variant="outline" onClick={() => changeOpen(false)}>
               {t("Close")}
             </Button>
-            <Button type="button" disabled={saving} onClick={() => void save()}>
+            <Button type="button" disabled={saving} onClick={save}>
               {saving ? <Spinner data-icon="inline-start" /> : <SaveIcon data-icon="inline-start" />}
               {saveLabel}
             </Button>
@@ -350,7 +363,7 @@ function TaskTemplateManager({
               disabled={deleting}
               onClick={(event) => {
                 event.preventDefault();
-                void remove();
+                remove();
               }}
             >
               {deleting && <Spinner data-icon="inline-start" />}
@@ -387,25 +400,23 @@ export function TaskTemplateControls({
   portalContainer,
 }: TaskTemplateControlsProps) {
   const [state, dispatch] = React.useReducer(taskTemplateControlsReducer, initialTaskTemplateControlsState);
-  const { items: templates, loading } = state.templates;
   const { inputValue: templateInputValue, pending: pendingTemplate } = state.picker;
   const { open: managerOpen, seed: managerSeed } = state.manager;
 
-  const loadTemplates = React.useCallback(async () => {
-    dispatch({ type: "list/loadStarted" });
-    try {
-      dispatch({ type: "list/loaded", items: await api.taskTemplates() });
-    } catch (error) {
-      dispatch({ type: "list/loaded", items: [] });
-      toast.error(t("Failed to load templates: {error}", { error: (error as Error).message }));
-    } finally {
-      dispatch({ type: "list/loadFinished" });
-    }
-  }, []);
+  const queryClient = useQueryClient();
+  const templatesQuery = useQuery({
+    queryKey: queryKeys.taskTemplates(),
+    queryFn: () => api.taskTemplates(),
+  });
+  const templates = templatesQuery.data ?? NO_TEMPLATES;
+  const loading = templatesQuery.isPending;
+  const templatesFresh = useFreshRead(queryKeys.taskTemplates());
 
-  React.useEffect(() => {
-    void loadTemplates();
-  }, [loadTemplates]);
+  const upsertTemplate = (template: TaskTemplate) =>
+    void writeQueryData<TaskTemplate[]>(queryClient, queryKeys.taskTemplates(), (items = []) => [
+      template,
+      ...items.filter((item) => item.id !== template.id),
+    ]);
 
   const selectedTemplate = React.useMemo(
     () => templates.find((template) => template.id === selectedTemplateID) ?? null,
@@ -417,6 +428,7 @@ export function TaskTemplateControls({
   }, [selectedTemplate]);
 
   const applyTemplate = (template: TaskTemplate) => {
+    if (!templatesFresh) return;
     onApply(template);
     onSelectedTemplateIDChange(template.id);
     dispatch({ type: "confirmClosed" });
@@ -428,6 +440,7 @@ export function TaskTemplateControls({
       onSelectedTemplateIDChange(null);
       return;
     }
+    if (!templatesFresh) return;
     dispatch({ type: "inputValueChanged", value: template.name });
     const hasContent = description.trim() !== "" || goal.trim() !== "";
     const changesContent = description !== template.description || goal !== template.goal;
@@ -439,7 +452,9 @@ export function TaskTemplateControls({
   };
 
   const deleteTemplate = (id: number) => {
-    dispatch({ type: "templateRemoved", id });
+    void writeQueryData<TaskTemplate[]>(queryClient, queryKeys.taskTemplates(), (items) =>
+      items?.filter((template) => template.id !== id),
+    );
     if (selectedTemplateID === id) onSelectedTemplateIDChange(null);
   };
 
@@ -456,6 +471,7 @@ export function TaskTemplateControls({
               type="button"
               variant="ghost"
               size="sm"
+              disabled={!templatesFresh}
               onClick={() => dispatch({ type: "managerOpened", seed: null })}
             >
               <Settings2Icon data-icon="inline-start" />
@@ -465,7 +481,7 @@ export function TaskTemplateControls({
               type="button"
               variant="ghost"
               size="sm"
-              disabled={!description.trim() || !goal.trim()}
+              disabled={!templatesFresh || !description.trim() || !goal.trim()}
               onClick={() =>
                 dispatch({
                   type: "managerOpened",
@@ -496,7 +512,7 @@ export function TaskTemplateControls({
             id="task-template-picker"
             className="w-full"
             placeholder={pickerPlaceholder}
-            disabled={loading || templates.length === 0}
+            disabled={loading || !templatesFresh || templates.length === 0}
             showClear
           />
           <ComboboxContent portalContainer={portalContainer}>
@@ -552,8 +568,8 @@ export function TaskTemplateControls({
         onOpenChange={(open) => dispatch({ type: "managerOpenChanged", open })}
         templates={templates}
         seed={managerSeed}
-        onCreated={(template) => dispatch({ type: "templateUpserted", template })}
-        onUpdated={(template) => dispatch({ type: "templateUpserted", template })}
+        onCreated={upsertTemplate}
+        onUpdated={upsertTemplate}
         onDeleted={deleteTemplate}
       />
     </>

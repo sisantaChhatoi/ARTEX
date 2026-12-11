@@ -4,4 +4,12 @@ export const queryKeys = {
   mcpTools: (id: number) => ["mcpTools", id] as const,
   resourceVisibilityOf: (kind: string) => ["resourceVisibility", kind] as const,
   resourceVisibility: (kind: string, id: number) => ["resourceVisibility", kind, id] as const,
+  settings: () => ["settings"] as const,
+  llmProfiles: () => ["llmProfiles"] as const,
+  companies: () => ["companies"] as const,
+  tasksAll: () => ["tasks"] as const,
+  tasks: (companyId: number | null = null) => ["tasks", companyId] as const,
+  taskTemplates: () => ["taskTemplates"] as const,
+  taskCategories: () => ["taskCategories"] as const,
+  taskArchives: (q: { page: number; size: number; q: string; state?: string }) => ["taskArchives", q] as const,
 };
