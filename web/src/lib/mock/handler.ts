@@ -1232,7 +1232,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       status: "created",
       target_gate: requestedTargetGate ?? hasScope,
       target_gate_opt_out: requestedTargetGate === false,
-      turbo: b.turbo === true,
+      turbo: b.turbo !== false,
       created_at: now.toISOString(),
       created_unix: Math.floor(now.getTime() / 1000),
       paused: false,
@@ -1592,6 +1592,8 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       },
     };
   }
+  if (seg[0] === "tasks" && seg[2] === "dreamer" && seg[3] === "candidates" && m === "GET")
+    return { items: [], next_before: "" };
   if (seg[0] === "tasks" && seg[2] === "coverage-graph") return D.coverageGraph;
   if (seg[0] === "tasks" && seg[2] === "asset-refs") return D.assetRefsFor(Number(q.get("asset_id") ?? 0));
 
