@@ -91,3 +91,30 @@ export function llmRecordsPageReducer(state: LLMRecordsPageState, action: LLMRec
       };
   }
 }
+
+export type DeleteTaskCheck = {
+  task: string;
+  session: string;
+  debouncedSession: string;
+  deleting: boolean;
+  listReady: boolean;
+  records: { task_id: string }[];
+};
+
+export function canDeleteTaskRecords({
+  task,
+  session,
+  debouncedSession,
+  deleting,
+  listReady,
+  records,
+}: DeleteTaskCheck) {
+  return (
+    !!task &&
+    session.trim() === debouncedSession &&
+    !deleting &&
+    listReady &&
+    records.length > 0 &&
+    records.every((record) => record.task_id === task)
+  );
+}

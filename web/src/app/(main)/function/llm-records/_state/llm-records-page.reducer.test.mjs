@@ -1,4 +1,6 @@
-import { initialLLMRecordsPageState, llmRecordsPageReducer } from "./llm-records-page.reducer.ts";
+import { createRecordHistoryCache } from "@/hooks/record-history-cache.ts";
+
+import { canDeleteTaskRecords, initialLLMRecordsPageState, llmRecordsPageReducer } from "./llm-records-page.reducer.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -38,4 +40,38 @@ test("the raw view toggles back and forth", () => {
   const raw = reduce([{ type: "rawViewToggled" }]);
   assert.equal(raw.detail.rawView, !initialLLMRecordsPageState.detail.rawView);
   assert.equal(reduce([{ type: "rawViewToggled" }], raw).detail.rawView, initialLLMRecordsPageState.detail.rawView);
+});
+
+test("deletion requires current, non-empty results belonging to the selected task", () => {
+  const row = { id: 1, task_id: "A" };
+  const ready = { task: "A", session: "", debouncedSession: "", deleting: false, listReady: true, records: [row] };
+  assert.equal(canDeleteTaskRecords(ready), true);
+  for (const change of [
+    { records: [] },
+    { records: [row, { id: 2, task_id: "B" }] },
+    { task: "" },
+    { session: "pending" },
+    { deleting: true },
+    { listReady: false },
+  ]) {
+    assert.equal(canDeleteTaskRecords({ ...ready, ...change }), false, JSON.stringify(change));
+  }
+});
+
+test("recordHistoryCache evicts deleted task rows without touching other tasks or routes", () => {
+  const cache = createRecordHistoryCache(3);
+  cache.remember("/function/llm-records:record:1", { id: 1, task_id: "task-a" });
+  cache.remember("/function/llm-records:record:2", { id: 2, task_id: "task-b" });
+  cache.remember("/function/commands:command:1", { id: 1, task_id: "task-a" });
+
+  cache.evict("/function/llm-records:record:", (item) => item.task_id === "task-a");
+
+  assert.equal(cache.get("/function/llm-records:record:1"), undefined);
+  assert.deepEqual(cache.get("/function/llm-records:record:2"), { id: 2, task_id: "task-b" });
+  assert.deepEqual(cache.get("/function/commands:command:1"), { id: 1, task_id: "task-a" });
+
+  cache.remember("/function/llm-records:record:3", { id: 3, task_id: "task-c" });
+  cache.remember("/function/llm-records:record:4", { id: 4, task_id: "task-d" });
+  assert.equal(cache.get("/function/llm-records:record:2"), undefined);
+  assert.deepEqual(cache.get("/function/llm-records:record:4"), { id: 4, task_id: "task-d" });
 });
