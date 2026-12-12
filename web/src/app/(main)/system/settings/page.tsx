@@ -58,11 +58,13 @@ export default function SystemSettingsPage() {
   const { set: braveKeySet, input: braveKeyInput } = apiKeys.brave;
   const { set: tavilyKeySet, input: tavilyKeyInput } = apiKeys.tavily;
   const { set: keenableKeySet, input: keenableKeyInput } = apiKeys.keenable;
+  const { set: firecrawlKeySet, input: firecrawlKeyInput } = apiKeys.firecrawl;
   const { pythonInterpreter: pyInterp, workers } = runtime;
   const saving = requests.save.pending;
   const savingKey = requests.braveKey.pending;
   const savingTavilyKey = requests.tavilyKey.pending;
   const savingKeenableKey = requests.keenableKey.pending;
+  const savingFirecrawlKey = requests.firecrawlKey.pending;
   const savingProxy = requests.proxy.pending;
   const savingGlobalProxy = requests.globalProxy.pending;
   const savingWorkers = requests.workers.pending;
@@ -271,6 +273,18 @@ export default function SystemSettingsPage() {
       .finally(() => dispatch({ type: "request/finished", key: "keenableKey" }));
   };
 
+  const saveFirecrawlKey = () => {
+    dispatch({ type: "request/started", key: "firecrawlKey" });
+    api
+      .setSettings({ firecrawl_search_api_key: firecrawlKeyInput })
+      .then((s) => {
+        dispatch({ type: "apiKeySaved", provider: "firecrawl", settings: s });
+        toast.success(t("Saved Firecrawl API Key"));
+      })
+      .catch((e) => toast.error(t("Save failed: {error}", { error: (e as Error).message })))
+      .finally(() => dispatch({ type: "request/finished", key: "firecrawlKey" }));
+  };
+
   const saveProxy = () => {
     dispatch({ type: "request/started", key: "proxy" });
     api
@@ -325,6 +339,7 @@ export default function SystemSettingsPage() {
         brave_search_api_key: braveKeyInput,
         tavily_search_api_key: tavilyKeyInput,
         keenable_search_api_key: keenableKeyInput,
+        firecrawl_search_api_key: firecrawlKeyInput,
       })
       .then((r) => {
         if (r.ok)
@@ -643,7 +658,7 @@ export default function SystemSettingsPage() {
               <br />
               {rich(
                 t(
-                  "Sources: <b>DuckDuckGo (ddgs)</b> (no key needed), <b>Brave</b> (requires a Brave API Key), <b>Tavily</b> (requires a Tavily API Key), <b>Keenable</b> (no key needed; a key raises the limit) or <b>DeepSeek</b> (reuses the current LLM config). When the master switch is off, the per-agent web search switches are unavailable.",
+                  "Sources: <b>DuckDuckGo (ddgs)</b> (no key needed), <b>Brave</b> (requires a Brave API Key), <b>Tavily</b> (requires a Tavily API Key), <b>Keenable</b> (no key needed; a key raises the limit), <b>Firecrawl</b> (no key needed; a key raises the limit) or <b>DeepSeek</b> (reuses the current LLM config). When the master switch is off, the per-agent web search switches are unavailable.",
                 ),
               )}
             </CardDescription>
@@ -685,6 +700,7 @@ export default function SystemSettingsPage() {
                     <SelectItem value="brave-free">{t("Brave (requires key)")}</SelectItem>
                     <SelectItem value="tavily">{t("Tavily (requires key)")}</SelectItem>
                     <SelectItem value="keenable">{t("Keenable (keyless, optional key)")}</SelectItem>
+                    <SelectItem value="firecrawl">{t("Firecrawl (keyless, optional key)")}</SelectItem>
                     <SelectItem value="deepseek">{t("DeepSeek (official)")}</SelectItem>
                   </SelectContent>
                 </Select>
@@ -831,6 +847,44 @@ export default function SystemSettingsPage() {
                     t(
                       "Queries leave this instance and go to api.keenable.ai. The request carries <b>X-Keenable-Title: ARTEX</b> so the provider can identify the caller. With no key, the public endpoint is rate-limited per IP; a key raises the limit, but the backend works without one.",
                     ),
+                  )}
+                </p>
+              </div>
+            )}
+
+            {webSearch && backend === "firecrawl" && (
+              <div className="flex flex-col gap-2">
+                <Label htmlFor="firecrawl-key" className="text-sm font-normal text-muted-foreground">
+                  {t("Firecrawl Search API Key (optional)")}
+                  {firecrawlKeySet && <span className="ml-2 text-xs text-emerald-500">{t("Configured")}</span>}
+                </Label>
+                <div className="flex items-center gap-2">
+                  <Input
+                    id="firecrawl-key"
+                    type="password"
+                    autoComplete="off"
+                    placeholder={
+                      firecrawlKeySet
+                        ? t("Configured (leave empty to keep)")
+                        : t("Optional: leave empty to search without a key")
+                    }
+                    value={firecrawlKeyInput}
+                    disabled={!loaded || savingFirecrawlKey}
+                    onChange={(e) =>
+                      dispatch({ type: "apiKeyInputChanged", provider: "firecrawl", input: e.target.value })
+                    }
+                  />
+                  <Button
+                    type="button"
+                    onClick={saveFirecrawlKey}
+                    disabled={!loaded || savingFirecrawlKey || firecrawlKeyInput.trim() === ""}
+                  >
+                    {t("Save")}
+                  </Button>
+                </div>
+                <p className="text-muted-foreground text-xs leading-relaxed">
+                  {t(
+                    "Queries leave this instance and go to api.firecrawl.dev. Only titles, links and snippets are requested, so each search costs the base rate and no pages are scraped. With no key, requests are heavily rate-limited; a key raises the limit.",
                   )}
                 </p>
               </div>

@@ -46,12 +46,13 @@ import (
 const KeenableSearchTitle = "ARTEX"
 
 type WebSearchOpts struct {
-	Enabled     bool
-	Backend     string
-	BraveKey    string
-	TavilyKey   string
-	KeenableKey string
-	Proxy       string
+	Enabled      bool
+	Backend      string
+	BraveKey     string
+	TavilyKey    string
+	KeenableKey  string
+	FirecrawlKey string
+	Proxy        string
 	// DeepSeek* comes from the currently active LLM config (only the official
 	// DeepSeek endpoint in anthropic format) — not configured separately; it follows
 	// the LLM config switch.
@@ -788,6 +789,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		TavilySearchAPIKey:    w.webSearch.TavilyKey,
 		KeenableSearchAPIKey:  w.webSearch.KeenableKey,
 		KeenableSearchTitle:   KeenableSearchTitle,
+		FirecrawlSearchAPIKey: w.webSearch.FirecrawlKey,
 		DeepSeekSearchBaseURL: w.webSearch.DeepSeekBaseURL,
 		DeepSeekSearchAPIKey:  w.webSearch.DeepSeekAPIKey,
 		DeepSeekSearchModel:   w.webSearch.DeepSeekModel,

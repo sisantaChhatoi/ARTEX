@@ -152,6 +152,7 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		TavilySearchAPIKey:    m.webSearch.TavilyKey,
 		KeenableSearchAPIKey:  m.webSearch.KeenableKey,
 		KeenableSearchTitle:   KeenableSearchTitle,
+		FirecrawlSearchAPIKey: m.webSearch.FirecrawlKey,
 		DeepSeekSearchBaseURL: m.webSearch.DeepSeekBaseURL,
 		DeepSeekSearchAPIKey:  m.webSearch.DeepSeekAPIKey,
 		DeepSeekSearchModel:   m.webSearch.DeepSeekModel,

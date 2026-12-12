@@ -27,7 +27,7 @@ export type WebSearchSettings = {
   proxy: string;
 };
 
-export type ApiKeyProvider = "brave" | "tavily" | "keenable";
+export type ApiKeyProvider = "brave" | "tavily" | "keenable" | "firecrawl";
 
 /** A write-only search API key: whether one is stored, and what is typed into the input. */
 export type ApiKeyField = { set: boolean; input: string };
@@ -46,6 +46,7 @@ export type SettingsRequest =
   | "braveKey"
   | "tavilyKey"
   | "keenableKey"
+  | "firecrawlKey"
   | "proxy"
   | "globalProxy"
   | "globalProxyTest"
@@ -99,6 +100,7 @@ export const initialSystemSettingsPageState: SystemSettingsPageState = {
     brave: { set: false, input: "" },
     tavily: { set: false, input: "" },
     keenable: { set: false, input: "" },
+    firecrawl: { set: false, input: "" },
   },
   globalProxy: "",
   runtime: { pythonInterpreter: "", workers: "3" },
@@ -110,6 +112,7 @@ export const initialSystemSettingsPageState: SystemSettingsPageState = {
     "braveKey",
     "tavilyKey",
     "keenableKey",
+    "firecrawlKey",
     "proxy",
     "globalProxy",
     "globalProxyTest",
@@ -150,6 +153,7 @@ function applySettings(state: SystemSettingsPageState, s: Settings): SystemSetti
   next = setApiKey(next, "brave", { set: !!s.brave_key_set });
   next = setApiKey(next, "tavily", { set: !!s.tavily_key_set });
   next = setApiKey(next, "keenable", { set: !!s.keenable_key_set });
+  next = setApiKey(next, "firecrawl", { set: !!s.firecrawl_key_set });
   next = setSlice(next, "globalProxy", s.global_proxy ?? "");
   if (!state.retentionDirty) {
     next = setSlice(next, "trafficRetention", String(s.traffic_retention_days ?? 0));

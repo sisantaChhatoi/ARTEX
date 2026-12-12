@@ -12,6 +12,7 @@ const settings = {
   brave_key_set: false,
   tavily_key_set: true,
   keenable_key_set: false,
+  firecrawl_key_set: false,
   web_search_proxy: "http://proxy:8080",
   global_proxy: "",
   workers: 5,
