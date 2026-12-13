@@ -17,7 +17,7 @@ var (
 	scopeDomainRE = regexp.MustCompile(`^(\*\.)?[\p{L}\p{N}_-]+(\.[\p{L}\p{N}_-]+)*\.?$`)
 )
 
-func isValidTaskID(id string) bool {
+func IsValidTaskID(id string) bool {
 	if len(id) == 0 || len(id) > 64 {
 		return false
 	}
@@ -75,7 +75,7 @@ const (
 // ValidateTaskID verifies a task ID is safe for Docker names, labels, and workspace paths.
 func ValidateTaskID(id string) error {
 	id = strings.TrimSpace(id)
-	if !isValidTaskID(id) {
+	if !IsValidTaskID(id) {
 		return fmt.Errorf("%w: invalid task id %q", ErrBadRequest, id)
 	}
 	return nil

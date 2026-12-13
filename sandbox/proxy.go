@@ -69,7 +69,7 @@ func (c *CaptureChain) dial(ctx context.Context, _, _ string) (net.Conn, error) 
 // token is what authenticates the chain.
 func (c *CaptureChain) markerPassword() string {
 	p := strconv.Itoa(c.DirectPort) + ":" + c.Token
-	if id := strings.TrimSpace(c.TaskID); isValidTaskID(id) {
+	if id := strings.TrimSpace(c.TaskID); IsValidTaskID(id) {
 		p += ":" + id
 	}
 	return p

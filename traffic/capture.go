@@ -20,6 +20,8 @@ import (
 
 	mproxy "github.com/lqqyt2423/go-mitmproxy/proxy"
 	xproxy "golang.org/x/net/proxy"
+
+	"github.com/Autumn-27/artex/sandbox"
 )
 
 // CaptureMarkerUser is the Proxy-Authorization user a sandbox egress proxy
@@ -138,32 +140,10 @@ func (t *Traffic) captureDirectLeg(proxyAuthorization, peer string) (*url.URL, s
 	if err != nil || ap.Addr().IsUnspecified() {
 		return nil, ""
 	}
-	if taskID != "" && !validCaptureTaskID(taskID) {
+	if taskID != "" && !sandbox.IsValidTaskID(taskID) {
 		taskID = ""
 	}
 	return &url.URL{Scheme: "http", Host: net.JoinHostPort(ap.Addr().Unmap().String(), strconv.Itoa(port))}, taskID
-}
-
-// validCaptureTaskID mirrors sandbox.ValidateTaskID without importing the
-// sandbox package: a marker's task id is attribution, never policy.
-func validCaptureTaskID(id string) bool {
-	if len(id) == 0 || len(id) > 64 {
-		return false
-	}
-	c0 := id[0]
-	if !(c0 >= 'a' && c0 <= 'z' || c0 >= 'A' && c0 <= 'Z' || c0 >= '0' && c0 <= '9') {
-		return false
-	}
-	for i := 1; i < len(id); i++ {
-		c := id[i]
-		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '.' || c == '-') {
-			return false
-		}
-		if c == '.' && id[i-1] == '.' {
-			return false
-		}
-	}
-	return true
 }
 
 // admit runs on every request a client sends to the proxy itself (a CONNECT
