@@ -106,7 +106,16 @@ func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
 	var decided bool
 	res := g.applyIntercept(ctx, ev, cmd, &decided)
 	if res.Decision != "block" {
-		if err := intercept.CheckStatefulTool(ctx, ev.ToolName, ev.Input, "", ""); err != nil {
+		var err error
+		if ev.ToolName == "RawHTTP" || ev.ToolName == "RaceHTTP" {
+			// Wire tools acquire leases in their handler after batch and
+			// egress validation; the hook still enforces baselines and fails
+			// closed on invalid input so a rejected call takes no lease.
+			err = intercept.CheckStatefulBaseline(ctx, ev.ToolName, ev.Input, "", "")
+		} else {
+			err = intercept.CheckStatefulTool(ctx, ev.ToolName, ev.Input, "", "")
+		}
+		if err != nil {
 			res = g.block(ev.ToolName, systemBlockMessage(err.Error()), cmd)
 		}
 	}
@@ -132,11 +141,12 @@ func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
 	return res
 }
 
-// toolAuditCommand is the shell-command surface for the audit log: Bash and
-// shell_open's command, shell_send's text. Other tools record an empty command.
+// toolAuditCommand is the shell-command surface for the audit log: Bash,
+// shell_open and Monitor's command, shell_send's text, hex and paste, one per
+// line in the order they are typed. Other tools record an empty command.
 func toolAuditCommand(ev hook.Event) string {
 	switch ev.ToolName {
-	case "Bash", "shell_open":
+	case "Bash", "shell_open", "Monitor":
 		var in struct {
 			Command string `json:"command"`
 		}
@@ -144,14 +154,18 @@ func toolAuditCommand(ev hook.Event) string {
 		return in.Command
 	case "shell_send":
 		var in struct {
-			Text  string `json:"text"`
-			Paste string `json:"paste"`
+			Text  string   `json:"text"`
+			Paste string   `json:"paste"`
+			Hex   []string `json:"hex"`
 		}
 		_ = json.Unmarshal(ev.Input, &in)
-		if in.Text != "" {
-			return in.Text
+		var typed []string
+		for _, s := range []string{in.Text, intercept.DecodeShellHex(in.Hex), in.Paste} {
+			if s != "" {
+				typed = append(typed, s)
+			}
 		}
-		return in.Paste
+		return strings.Join(typed, "\n")
 	}
 	return ""
 }
@@ -213,11 +227,14 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event, cmd string, d
 	rules := !g.targetOnly && g.interceptor != nil && g.interceptor.IsToolEnabled(ev.ToolName)
 	innerRules := !g.targetOnly && g.interceptor != nil && wrapped &&
 		(g.interceptor.IsToolEnabled(ev.ToolName) || g.interceptor.IsToolEnabled(innerTool))
-	// Persistence tools (custom tools, MCP servers, skills) always meet their built-in
-	// approval, in the target-only guard too; see intercept.MatchPersistence.
+	// Persistence tools and finding-status changes always meet their built-in
+	// human approval, in the target-only guard too and independently of the
+	// saved enabled-tools list.
 	persist := g.interceptor != nil && intercept.IsPersistenceTool(ev.ToolName)
 	innerPersist := g.interceptor != nil && wrapped && intercept.IsPersistenceTool(innerTool)
-	if !rules && !innerRules && !gated && !persist && !innerPersist {
+	findingStatus := g.interceptor != nil && intercept.IsFindingStatusTool(ev.ToolName)
+	innerFindingStatus := g.interceptor != nil && wrapped && intercept.IsFindingStatusTool(innerTool)
+	if !rules && !innerRules && !gated && !persist && !innerPersist && !findingStatus && !innerFindingStatus {
 		return hook.Result{}
 	}
 	ctx = intercept.WithCall(ctx, ev.ToolName, ev.Input)
@@ -229,6 +246,10 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event, cmd string, d
 		dec, ok := g.interceptor.MatchPersistence(innerTool, innerInput)
 		d.consider(dec, innerTool, innerInput, ok)
 	}
+	if innerFindingStatus {
+		dec, ok := g.interceptor.MatchFindingStatusApproval(innerTool, innerInput)
+		d.consider(dec, innerTool, innerInput, ok)
+	}
 	if innerRules {
 		dec, ok := g.interceptor.Match(innerTool, innerInput)
 		d.consider(dec, innerTool, innerInput, ok)
@@ -237,12 +258,18 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event, cmd string, d
 		dec, ok := g.interceptor.MatchPersistence(ev.ToolName, ev.Input)
 		d.consider(dec, ev.ToolName, ev.Input, ok)
 	}
+	if findingStatus {
+		dec, ok := g.interceptor.MatchFindingStatusApproval(ev.ToolName, ev.Input)
+		d.consider(dec, ev.ToolName, ev.Input, ok)
+	}
 	if rules {
 		if dec, ok := g.interceptor.Match(ev.ToolName, ev.Input); ok {
 			d.consider(dec, ev.ToolName, ev.Input, true)
-		} else if !d.ok {
+		} else if !d.ok && !intercept.ToolOwnsFallbackJudge(ev.ToolName) {
 			// No rule matched. Ask the LLM fallback judge (if enabled); when it is off
-			// or unwired, keep current behavior and allow.
+			// or unwired, keep current behavior and allow. Tools that own their
+			// permission review (path_access) skip this generic judge: their
+			// implementation decides after validating the request.
 			dec, _ := g.interceptor.Judge(ctx, ev.ToolName, ev.Input)
 			d.consider(dec, ev.ToolName, ev.Input, true)
 		}

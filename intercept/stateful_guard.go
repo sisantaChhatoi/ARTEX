@@ -519,6 +519,52 @@ func (g *StatefulTargetGuard) Heartbeat(taskID string, intentID int64) {
 	g.mu.Unlock()
 }
 
+// StartStatefulHeartbeat keeps the actor's mutation leases fresh while a long
+// operation is in flight. The returned stop function must be called when the
+// operation finishes; it does nothing when the guard or actor is absent.
+func StartStatefulHeartbeat(ctx context.Context) func() {
+	noop := func() {}
+	if !StatefulGuardEnabled() {
+		return noop
+	}
+	g := StatefulGuardFromContext(ctx)
+	actor, ok := StatefulActorFromContext(ctx)
+	if g == nil || !ok {
+		return noop
+	}
+	interval := g.EffectiveTTL() / 3
+	if interval <= 0 || interval > 30*time.Second {
+		interval = 30 * time.Second
+	}
+	if interval < 50*time.Millisecond {
+		interval = 50 * time.Millisecond
+	}
+	stopCh := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-stopCh:
+				return
+			case <-ticker.C:
+				g.Heartbeat(actor.TaskID, actor.IntentID)
+			}
+		}
+	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			close(stopCh)
+			<-done
+		})
+	}
+}
+
 // TouchStatefulHeartbeat refreshes the lease heartbeat for the actor on ctx if
 // both guard and actor are present and the stateful guard is enabled.
 func TouchStatefulHeartbeat(ctx context.Context) {
@@ -620,13 +666,388 @@ var (
 		"python", "python2", "python3", "node", "perl", "ruby", "php",
 		"nc", "ncat", "socat", "openssl", "fetch", "lwp-request",
 	)
+	// httpClientProgs are CLI programs whose HTTP method/body flags (-d, -F,
+	// --json, --data*, --form*, --upload-file, --post-data, -X POST, etc.)
+	// indicate a mutating HTTP request. Non-HTTP CLI utilities (tr, cut,
+	// base64, grep, awk, nmap, nuclei, httpx, test/[) use those same flag
+	// letters for non-HTTP semantics (delete chars, delimiter, decode, fixed
+	// strings, field separator, fast scan, JSON output, directory test).
+	httpClientProgs = strSet(
+		"curl", "wget", "http", "https", "xh", "httpie", "curlie",
+		"grpcurl", "hurl", "fetch", "lwp-request",
+		"ffuf", "wfuzz", "sqlmap",
+	)
+	httpieClientProgs = strSet("http", "https", "xh", "httpie")
+	// scriptInterpreterProgs execute inline scripts or heredocs that can issue
+	// mutating HTTP calls (requests.post, http.Post, fetch method:POST, etc.).
+	scriptInterpreterProgs = strSet(
+		"python", "python2", "python3",
+		"node", "nodejs", "deno", "bun",
+		"perl", "ruby", "php", "go", "pwsh", "powershell",
+	)
 )
+
+func isScriptInterpreter(prog string) bool {
+	if scriptInterpreterProgs[prog] {
+		return true
+	}
+	for _, prefix := range []string{"python", "php", "ruby", "perl"} {
+		if strings.HasPrefix(prog, prefix) && len(prog) > len(prefix) {
+			c := prog[len(prefix)]
+			if c >= '0' && c <= '9' {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func httpieArgsMutating(rest []callWord) bool {
+	for _, w := range rest {
+		if !w.Literal {
+			continue
+		}
+		tok := w.Value
+		if strings.HasPrefix(tok, "-") {
+			continue
+		}
+		return isMutatingHTTPMethod(tok)
+	}
+	return false
+}
+
+// commandMatchesMutatingHTTP evaluates whether one parsed shell simple command
+// (after unwrapping wrappers such as env/timeout/sudo/xargs/exec/busybox) issues
+// a mutating HTTP request. Method/body CLI flags are only applied to HTTP client
+// programs; script interpreters are checked for mutating HTTP API calls and
+// embedded HTTP client invocations inside script payload arguments only.
+func commandMatchesMutatingHTTP(prog string, rest []callWord, shallow string, stmt *syntax.Stmt, depth int) bool {
+	p := strings.ToLower(strings.TrimSpace(prog))
+	if p == "" {
+		return textMatchesMutatingHTTP(shallow)
+	}
+	// libwww-perl's POST/PUT/DELETE programs send a mutating method by name, and
+	// lwp-request takes it from -m/--method.
+	if mutatingPerlLWP(p, rest) {
+		return true
+	}
+	if httpClientProgs[p] {
+		if httpieClientProgs[p] && httpieArgsMutating(rest) {
+			return true
+		}
+		return mutatingMethodFlagRe.MatchString(shallow) ||
+			mutatingBodyFlagRe.MatchString(shallow) ||
+			curlAttachedBodyRe.MatchString(shallow) ||
+			httpieMutatingRe.MatchString(shallow)
+	}
+	if isScriptInterpreter(p) {
+		for _, payload := range extractScriptPayloads(p, rest, stmt) {
+			if scriptPayloadMatchesMutatingHTTP(p, payload, depth) {
+				return true
+			}
+		}
+		return false
+	}
+	// find's -exec and GNU parallel's command list keep their child as a
+	// separate argv, which the shell parser never descends into.
+	return mutatingThroughExecWrapper(shallow)
+}
+
+func extractScriptPayloads(prog string, rest []callWord, stmt *syntax.Stmt) []string {
+	var payloads []string
+	isPHP := prog == "php" || strings.HasPrefix(prog, "php")
+	isPS := prog == "pwsh" || prog == "powershell"
+	isPy := prog == "python" || strings.HasPrefix(prog, "python")
+
+	addWord := func(w callWord) {
+		var val string
+		if w.Literal {
+			val = w.Value
+		} else if w.word != nil {
+			val = renderWordUnquotedShallow(w.word)
+		}
+		if strings.TrimSpace(val) != "" {
+			payloads = append(payloads, val)
+		}
+	}
+
+	endOfFlags := false
+	for i := 0; i < len(rest); i++ {
+		w := rest[i]
+		if endOfFlags || !w.Literal {
+			addWord(w)
+			continue
+		}
+		tok := w.Value
+		if tok == "--" {
+			endOfFlags = true
+			continue
+		}
+		if !strings.HasPrefix(tok, "-") || tok == "-" {
+			addWord(w)
+			continue
+		}
+		lower := strings.ToLower(tok)
+		if strings.HasPrefix(lower, "--eval=") {
+			if orig := tok[len("--eval="):]; strings.TrimSpace(orig) != "" {
+				payloads = append(payloads, orig)
+			}
+			continue
+		}
+		if strings.HasPrefix(lower, "--print=") {
+			if orig := tok[len("--print="):]; strings.TrimSpace(orig) != "" {
+				payloads = append(payloads, orig)
+			}
+			continue
+		}
+		if isPS {
+			if strings.HasPrefix(lower, "-command=") {
+				if orig := tok[len("-command="):]; strings.TrimSpace(orig) != "" {
+					payloads = append(payloads, orig)
+				}
+				continue
+			}
+			if strings.HasPrefix(lower, "--command=") {
+				if orig := tok[len("--command="):]; strings.TrimSpace(orig) != "" {
+					payloads = append(payloads, orig)
+				}
+				continue
+			}
+			if lower == "-c" || lower == "-command" || lower == "--command" {
+				if i+1 < len(rest) {
+					addWord(rest[i+1])
+					i++
+				}
+				continue
+			}
+		}
+		switch tok {
+		case "-c", "-e", "-E", "-p", "--eval", "--print":
+			if i+1 < len(rest) {
+				addWord(rest[i+1])
+				i++
+			}
+			continue
+		case "-r", "-R", "-B", "-F":
+			if isPHP {
+				if i+1 < len(rest) {
+					addWord(rest[i+1])
+					i++
+				}
+				continue
+			}
+		}
+		// Attached inline-code forms like python3 -c'code', perl -e'code', php -r'code'.
+		if !strings.HasPrefix(tok, "--") && len(tok) > 2 {
+			if isPy && strings.HasPrefix(tok, "-c") {
+				payloads = append(payloads, tok[2:])
+				continue
+			}
+			if !isPy && !isPS && (strings.HasPrefix(tok, "-e") || strings.HasPrefix(tok, "-E")) {
+				payloads = append(payloads, tok[2:])
+				continue
+			}
+			if isPHP && strings.HasPrefix(tok, "-r") {
+				payloads = append(payloads, tok[2:])
+				continue
+			}
+			// Combined short flags ending with an inline-code option, e.g.
+			// python3 -dc '...' or perl -ne '...' or ruby -pe '...'.
+			last := tok[len(tok)-1]
+			if (isPy && last == 'c') || (!isPy && !isPS && (last == 'e' || last == 'E')) || (isPHP && last == 'r') {
+				if i+1 < len(rest) {
+					addWord(rest[i+1])
+					i++
+				}
+				continue
+			}
+		}
+		// Known non-code interpreter flags that consume a separate argument.
+		switch tok {
+		case "-W", "-X", "-m", "--require", "--check-hash-based-pycs":
+			if i+1 < len(rest) {
+				i++
+			}
+			continue
+		case "-r":
+			if !isPHP && i+1 < len(rest) {
+				i++
+			}
+			continue
+		}
+		// Other interpreter flags (such as python3 -d, -u, -v) are skipped.
+	}
+
+	if stmt != nil {
+		for _, r := range stmt.Redirs {
+			if r.Hdoc != nil {
+				if h := strings.TrimSpace(renderWordShallow(r.Hdoc)); h != "" {
+					payloads = append(payloads, h)
+				}
+			}
+		}
+	}
+	return payloads
+}
+
+type scriptLiteralSpan struct {
+	value string
+	start int
+	end   int
+}
+
+func extractScriptLiterals(s string) []scriptLiteralSpan {
+	var out []scriptLiteralSpan
+	n := len(s)
+	for i := 0; i < n; {
+		c := s[i]
+		if c != '"' && c != '\'' && c != '`' {
+			i++
+			continue
+		}
+		start := i
+		// Triple-quoted strings (Python/Groovy/etc.).
+		if (c == '"' || c == '\'') && i+2 < n && s[i+1] == c && s[i+2] == c {
+			quote := s[i : i+3]
+			i += 3
+			contentStart := i
+			endIdx := strings.Index(s[i:], quote)
+			if endIdx >= 0 {
+				out = append(out, scriptLiteralSpan{
+					value: s[contentStart : i+endIdx],
+					start: start,
+					end:   i + endIdx + 3,
+				})
+				i += endIdx + 3
+				continue
+			}
+			break
+		}
+		i++
+		var sb strings.Builder
+		closed := false
+		for i < n {
+			ch := s[i]
+			if ch == '\\' && i+1 < n && c != '`' {
+				next := s[i+1]
+				switch next {
+				case '"', '\'', '\\':
+					sb.WriteByte(next)
+				default:
+					sb.WriteByte(ch)
+					sb.WriteByte(next)
+				}
+				i += 2
+				continue
+			}
+			if ch == c {
+				i++
+				closed = true
+				break
+			}
+			sb.WriteByte(ch)
+			i++
+		}
+		if closed {
+			out = append(out, scriptLiteralSpan{
+				value: sb.String(),
+				start: start,
+				end:   i,
+			})
+		}
+	}
+	return out
+}
+
+func isCommandWrapperName(prog string) bool {
+	switch prog {
+	case "env", "timeout", "command", "nohup", "time", "nice", "sudo", "stdbuf", "xargs", "exec", "busybox":
+		return true
+	default:
+		return false
+	}
+}
+
+func scriptPayloadMatchesMutatingHTTP(prog, payload string, depth int) bool {
+	if mutatingScriptCallRe.MatchString(payload) || oneLinerNamesMutatingCall(payload) || curlAttachedBodyRe.MatchString(payload) {
+		return true
+	}
+	if depth >= 3 {
+		return false
+	}
+	if prog == "pwsh" || prog == "powershell" {
+		if _, subMut, _, subOK := classifyShellCommand(payload, depth+1); subOK && subMut {
+			return true
+		}
+	}
+	spans := extractScriptLiterals(payload)
+	for _, sp := range spans {
+		lit := strings.TrimSpace(sp.value)
+		if lit == "" {
+			continue
+		}
+		if _, subMut, _, subOK := classifyShellCommand(lit, depth+1); subOK {
+			if subMut {
+				return true
+			}
+			continue
+		}
+		// Fallback for partial shell strings inside script concatenation that fail bash parsing.
+		fields := strings.Fields(lit)
+		if len(fields) > 0 {
+			words := make([]callWord, len(fields))
+			for i, f := range fields {
+				words[i] = callWord{Value: f, Literal: true}
+			}
+			uProg, uRest := unwrapSimpleCommand(words)
+			if httpClientProgs[strings.ToLower(uProg)] && commandMatchesMutatingHTTP(uProg, uRest, lit, nil, depth+1) {
+				return true
+			}
+		}
+	}
+	// Inspect argv-style literal sequences such as subprocess.run(["curl", "-X", "POST", url])
+	// or concatenated shell strings like "curl " + "-X POST ".
+	for i := 0; i < len(spans); i++ {
+		first := strings.TrimSpace(spans[i].value)
+		if first == "" {
+			continue
+		}
+		firstTok := strings.ToLower(path.Base(first))
+		if !httpClientProgs[firstTok] && !isCommandWrapperName(firstTok) {
+			continue
+		}
+		group := []callWord{{Value: first, Literal: true}}
+		rawParts := []string{first}
+		for j := i + 1; j < len(spans); j++ {
+			between := payload[spans[j-1].end:spans[j].start]
+			if strings.ContainsAny(between, ";\n|&") {
+				break
+			}
+			val := strings.TrimSpace(spans[j].value)
+			if val == "" {
+				continue
+			}
+			group = append(group, callWord{Value: val, Literal: true})
+			rawParts = append(rawParts, val)
+		}
+		if len(group) < 2 {
+			continue
+		}
+		uProg, uRest := unwrapSimpleCommand(group)
+		joined := strings.Join(rawParts, " ")
+		if httpClientProgs[strings.ToLower(uProg)] && commandMatchesMutatingHTTP(uProg, uRest, joined, nil, depth+1) {
+			return true
+		}
+	}
+	return false
+}
 
 func textMatchesMutatingHTTP(text string) bool {
 	return mutatingMethodFlagRe.MatchString(text) ||
 		mutatingBodyFlagRe.MatchString(text) ||
 		curlAttachedBodyRe.MatchString(text) ||
 		mutatingScriptCallRe.MatchString(text) ||
+		oneLinerNamesMutatingCall(text) ||
 		httpieMutatingRe.MatchString(text)
 }
 
@@ -676,6 +1097,11 @@ func extractShellCommandText(toolName string, input json.RawMessage, renderedTex
 func unwrapSimpleCommand(words []callWord) (string, []callWord) {
 	for len(words) > 0 {
 		if !words[0].Literal {
+			if words[0].word != nil && len(words[0].word.Parts) == 1 {
+				if lit, ok := words[0].word.Parts[0].(*syntax.Lit); ok && path.Base(lit.Value) == "[" {
+					return "[", words[1:]
+				}
+			}
 			base, ok := programBase(words[0].word)
 			if !ok {
 				return "", words
@@ -710,7 +1136,7 @@ func unwrapSimpleCommand(words []callWord) (string, []callWord) {
 				}
 				break
 			}
-			words = rest[i:]
+			words = rest[min(i, len(rest)):]
 		case "timeout":
 			i := 0
 			for i < len(rest) && rest[i].Literal {
@@ -733,7 +1159,7 @@ func unwrapSimpleCommand(words []callWord) (string, []callWord) {
 			if i < len(rest) {
 				i++
 			}
-			words = rest[i:]
+			words = rest[min(i, len(rest)):]
 		case "command", "nohup", "time":
 			i := 0
 			for i < len(rest) && rest[i].Literal && strings.HasPrefix(rest[i].Value, "-") {
@@ -743,7 +1169,7 @@ func unwrapSimpleCommand(words []callWord) (string, []callWord) {
 				}
 				i++
 			}
-			words = rest[i:]
+			words = rest[min(i, len(rest)):]
 		case "nice":
 			i := 0
 			for i < len(rest) && rest[i].Literal {
@@ -758,7 +1184,7 @@ func unwrapSimpleCommand(words []callWord) (string, []callWord) {
 				}
 				break
 			}
-			words = rest[i:]
+			words = rest[min(i, len(rest)):]
 		case "sudo":
 			i := 0
 			for i < len(rest) && rest[i].Literal {
@@ -777,7 +1203,7 @@ func unwrapSimpleCommand(words []callWord) (string, []callWord) {
 				}
 				break
 			}
-			words = rest[i:]
+			words = rest[min(i, len(rest)):]
 		case "stdbuf":
 			i := 0
 			for i < len(rest) && rest[i].Literal {
@@ -792,7 +1218,60 @@ func unwrapSimpleCommand(words []callWord) (string, []callWord) {
 				}
 				break
 			}
-			words = rest[i:]
+			words = rest[min(i, len(rest)):]
+		case "exec":
+			i := 0
+			for i < len(rest) && rest[i].Literal {
+				tok := rest[i].Value
+				if tok == "--" {
+					i++
+					break
+				}
+				if tok == "-a" {
+					i += 2
+					continue
+				}
+				if strings.HasPrefix(tok, "-") {
+					i++
+					continue
+				}
+				break
+			}
+			if i >= len(rest) {
+				return prog, rest
+			}
+			words = rest[min(i, len(rest)):]
+		case "busybox":
+			if len(rest) == 0 || (rest[0].Literal && strings.HasPrefix(rest[0].Value, "-")) {
+				return prog, rest
+			}
+			words = rest
+		case "xargs":
+			i := 0
+			for i < len(rest) && rest[i].Literal {
+				tok := rest[i].Value
+				if tok == "--" {
+					i++
+					break
+				}
+				switch tok {
+				case "-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s",
+					"--arg-file", "--delimiter",
+					"--max-lines", "--max-args", "--max-procs", "--max-chars",
+					"--process-slot-var":
+					i += 2
+					continue
+				}
+				if strings.HasPrefix(tok, "-") {
+					i++
+					continue
+				}
+				break
+			}
+			if i >= len(rest) {
+				return prog, rest
+			}
+			words = rest[min(i, len(rest)):]
 		default:
 			return prog, rest
 		}
@@ -906,6 +1385,81 @@ func extractShellDashCPayload(prog string, args []callWord) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+func extractEvalPayload(prog string, args []callWord) (string, bool) {
+	if prog != "eval" || len(args) == 0 {
+		return "", false
+	}
+	if args[0].Literal && args[0].Value == "--" {
+		args = args[1:]
+	}
+	if len(args) == 0 {
+		return "", false
+	}
+	parts := make([]string, 0, len(args))
+	for _, w := range args {
+		if w.Literal {
+			parts = append(parts, w.Value)
+		} else if w.word != nil {
+			parts = append(parts, renderWordUnquotedShallow(w.word))
+		}
+	}
+	payload := strings.TrimSpace(strings.Join(parts, " "))
+	if payload == "" {
+		return "", false
+	}
+	return payload, true
+}
+
+func unescapeBashDblQuoteLit(s string) string {
+	if !strings.ContainsRune(s, '\\') {
+		return s
+	}
+	var sb strings.Builder
+	sb.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			switch s[i+1] {
+			case '"', '\\', '$', '`':
+				sb.WriteByte(s[i+1])
+				i++
+				continue
+			}
+		}
+		sb.WriteByte(s[i])
+	}
+	return sb.String()
+}
+
+func renderWordUnquotedShallow(w *syntax.Word) string {
+	if w == nil {
+		return ""
+	}
+	printer := syntax.NewPrinter()
+	var sb strings.Builder
+	for _, part := range w.Parts {
+		switch p := part.(type) {
+		case *syntax.CmdSubst, *syntax.ProcSubst:
+			continue
+		case *syntax.DblQuoted:
+			for _, qp := range p.Parts {
+				switch q := qp.(type) {
+				case *syntax.CmdSubst, *syntax.ProcSubst:
+					continue
+				case *syntax.Lit:
+					sb.WriteString(unescapeBashDblQuoteLit(q.Value))
+				default:
+					_ = printer.Print(&sb, qp)
+				}
+			}
+		case *syntax.SglQuoted:
+			sb.WriteString(p.Value)
+		default:
+			_ = printer.Print(&sb, part)
+		}
+	}
+	return sb.String()
 }
 
 func renderWordShallow(w *syntax.Word) string {
@@ -1035,10 +1589,18 @@ func adbShellHTTPAction(remoteWords []callWord, depth int) (hosts []string, muta
 			}
 			return true
 		}
+		if payload, ok := extractEvalPayload(prog, rest); ok {
+			subHosts, subMut := adbShellHTTPAction([]callWord{{Value: payload, Literal: true}}, depth+1)
+			outHosts = append(outHosts, subHosts...)
+			if subMut {
+				mutating = true
+			}
+			return true
+		}
 		if adbRemoteHTTPClients[prog] {
 			rendered := renderStmtShallow(stmt)
 			extractHostsFromText(rendered, func(h string) { outHosts = append(outHosts, h) })
-			if textMatchesMutatingHTTP(rendered) {
+			if commandMatchesMutatingHTTP(prog, rest, rendered, stmt, depth) {
 				mutating = true
 			}
 		}
@@ -1151,15 +1713,36 @@ func classifyShellCommand(cmd string, depth int) (hosts []string, mutating bool,
 				}
 				if subSkipped {
 					skippedNonHTTP = true
+					extraHosts = append(extraHosts, subHosts...)
+				} else if shallow := renderStmtShallow(stmt); shallow != "" {
+					nonSkippedTexts = append(nonSkippedTexts, shallow)
 				}
-				extraHosts = append(extraHosts, subHosts...)
 				return true
+			}
+		}
+
+		if payload, hasPayload := extractEvalPayload(prog, rest); hasPayload {
+			subHosts, subMut, subSkipped, subOK := classifyShellCommand(payload, depth+1)
+			if subOK {
+				if subMut {
+					mutating = true
+				}
+				if subSkipped {
+					skippedNonHTTP = true
+					extraHosts = append(extraHosts, subHosts...)
+				} else if shallow := renderStmtShallow(stmt); shallow != "" {
+					nonSkippedTexts = append(nonSkippedTexts, shallow)
+				}
+				return true
+			}
+			if textMatchesMutatingHTTP(payload) {
+				mutating = true
 			}
 		}
 
 		shallow := renderStmtShallow(stmt)
 		nonSkippedTexts = append(nonSkippedTexts, shallow)
-		if textMatchesMutatingHTTP(shallow) {
+		if commandMatchesMutatingHTTP(prog, rest, shallow, stmt, depth) {
 			mutating = true
 		}
 		return true
@@ -1197,10 +1780,446 @@ func classifyShellCommand(cmd string, depth int) (hosts []string, mutating bool,
 	return hosts, mutating, true, true
 }
 
+// statefulAction is the host classification of one HTTP-ish tool call. A
+// mutating request only requires a baseline and mutation lease on the host it
+// actually mutates; read-only requests in the same race are not charged.
+type statefulAction struct {
+	hosts         []string
+	mutationHosts []string
+	mutating      bool
+}
+
+func (a *statefulAction) addHost(host string) {
+	h := canonicalHost(host)
+	if h == "" {
+		return
+	}
+	for _, existing := range a.hosts {
+		if existing == h {
+			return
+		}
+	}
+	a.hosts = append(a.hosts, h)
+}
+
+func (a *statefulAction) addMutationHost(host string) {
+	h := canonicalHost(host)
+	if h == "" {
+		return
+	}
+	a.mutating = true
+	for _, existing := range a.mutationHosts {
+		if existing == h {
+			return
+		}
+	}
+	a.mutationHosts = append(a.mutationHosts, h)
+}
+
+type wireHeaderShape struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
+type wireRequestShape struct {
+	Method  string            `json:"method"`
+	URL     string            `json:"url"`
+	RawWire string            `json:"raw_wire"`
+	Headers []wireHeaderShape `json:"headers"`
+	Body    string            `json:"body"`
+}
+
+// wireRawRequestLineRe finds request-line shaped runs anywhere in raw bytes,
+// including a method hidden after another HTTP/1.1 token on the same line.
+var wireRawRequestLineRe = regexp.MustCompile(`(?i)(?:^|[[:space:]])([^[:space:]]+)[[:space:]]+[^[:space:]]+[[:space:]]+HTTP/[0-9]+\.[0-9]+`)
+
+// structuredWireBoundaryVerified reports whether a structured RawHTTP/RaceHTTP
+// request is safely read-only: no body and no framing header that can hide or
+// smuggle additional request bytes.
+func structuredWireBoundaryVerified(r wireRequestShape) bool {
+	if r.Body != "" {
+		return false
+	}
+	contentLengths := 0
+	for _, h := range r.Headers {
+		name := strings.ToLower(strings.TrimSpace(h.Name))
+		switch name {
+		case "transfer-encoding":
+			return false
+		case "content-length":
+			contentLengths++
+			if contentLengths > 1 {
+				return false
+			}
+			n, err := strconv.ParseUint(strings.TrimSpace(h.Value), 10, 63)
+			if err != nil || n != 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// rawWireBoundaryVerified reports whether raw contains one request whose header
+// block and body framing have an unambiguous boundary. Any Transfer-Encoding,
+// duplicate/invalid Content-Length, missing header terminator, or trailing bytes
+// after the declared body is treated as ambiguous.
+func rawWireBoundaryVerified(raw string) bool {
+	head := ""
+	body := ""
+	best := -1
+	sepLen := 0
+	for _, sep := range []string{"\r\n\r\n", "\n\n", "\r\r"} {
+		if i := strings.Index(raw, sep); i >= 0 && (best < 0 || i < best) {
+			best = i
+			sepLen = len(sep)
+		}
+	}
+	if best < 0 {
+		return false
+	}
+	head = raw[:best]
+	body = raw[best+sepLen:]
+	head = strings.ReplaceAll(head, "\r\n", "\n")
+	head = strings.ReplaceAll(head, "\r", "\n")
+	lines := strings.Split(head, "\n")
+	if len(lines) == 0 {
+		return false
+	}
+	first := strings.Fields(lines[0])
+	if len(first) < 3 || !strings.HasPrefix(strings.ToUpper(first[2]), "HTTP/") {
+		return false
+	}
+	var contentLengths []uint64
+	for _, line := range lines[1:] {
+		if line == "" {
+			continue
+		}
+		colon := strings.IndexByte(line, ':')
+		if colon <= 0 {
+			return false
+		}
+		name := strings.ToLower(strings.TrimSpace(line[:colon]))
+		value := strings.TrimSpace(line[colon+1:])
+		switch name {
+		case "transfer-encoding":
+			return false
+		case "content-length":
+			n, err := strconv.ParseUint(value, 10, 63)
+			if err != nil {
+				return false
+			}
+			contentLengths = append(contentLengths, n)
+		}
+	}
+	if len(contentLengths) > 1 {
+		return false
+	}
+	if len(contentLengths) == 0 {
+		return len(body) == 0
+	}
+	return uint64(len(body)) == contentLengths[0]
+}
+
+// inspectRawWire extracts every HTTP request-line method found in raw_wire
+// bytes and whether the request boundary could be verified. A smuggled request
+// hidden inside a body or ambiguous framing must never be classified read-only.
+func inspectRawWire(raw string) ([]string, bool) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, true
+	}
+	var methods []string
+	seen := map[string]bool{}
+	addMethod := func(m string) {
+		m = strings.ToUpper(strings.TrimSpace(m))
+		if m != "" && !seen[m] {
+			seen[m] = true
+			methods = append(methods, m)
+		}
+	}
+	// Always classify the actual first request line, including custom method
+	// tokens that the broader scanner below cannot spell.
+	line := raw
+	if i := strings.IndexAny(raw, "\r\n"); i >= 0 {
+		line = raw[:i]
+	}
+	if fields := strings.Fields(line); len(fields) > 0 {
+		addMethod(fields[0])
+	}
+	for _, match := range wireRawRequestLineRe.FindAllStringSubmatch(raw, -1) {
+		if len(match) >= 2 {
+			addMethod(match[1])
+		}
+	}
+	return methods, rawWireBoundaryVerified(raw)
+}
+
+func classifyWireHTTPAction(toolName string, input json.RawMessage) (statefulAction, error) {
+	var action statefulAction
+	if len(input) == 0 {
+		return action, fmt.Errorf("%s input is missing", toolName)
+	}
+	addRequest := func(method, rawURL string) error {
+		method = strings.ToUpper(strings.TrimSpace(method))
+		if method == "" {
+			method = "GET"
+		}
+		rawURL = strings.TrimSpace(rawURL)
+		if rawURL == "" {
+			return fmt.Errorf("%s request URL is missing", toolName)
+		}
+		u, err := url.Parse(rawURL)
+		if err != nil {
+			return fmt.Errorf("%s request has an invalid URL: %w", toolName, err)
+		}
+		if u.User != nil {
+			return fmt.Errorf("%s request URL must not carry user info", toolName)
+		}
+		if s := strings.ToLower(u.Scheme); s != "http" && s != "https" {
+			return fmt.Errorf("%s request URL must use http or https", toolName)
+		}
+		t, ok := NormalizeTarget(rawURL)
+		if !ok || t.Host == "" {
+			return fmt.Errorf("%s request has an unreadable target host %q", toolName, rawURL)
+		}
+		action.addHost(t.Host)
+		switch method {
+		case "GET", "HEAD", "OPTIONS":
+		default:
+			action.addMutationHost(t.Host)
+		}
+		return nil
+	}
+	addShape := func(r wireRequestShape) error {
+		if methods, verified := inspectRawWire(r.RawWire); len(methods) > 0 {
+			for _, method := range methods {
+				if err := addRequest(method, r.URL); err != nil {
+					return err
+				}
+			}
+			if !verified {
+				// Ambiguous framing or a boundary we cannot verify must require
+				// the mutation baseline and lease without rewriting the bytes.
+				if err := addRequest("AMBIGUOUS", r.URL); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		method := strings.TrimSpace(r.Method)
+		if method == "" && strings.TrimSpace(r.RawWire) != "" {
+			return fmt.Errorf("%s raw_wire has no readable request method", toolName)
+		}
+		if err := addRequest(method, r.URL); err != nil {
+			return err
+		}
+		upper := strings.ToUpper(strings.TrimSpace(method))
+		if upper == "" || upper == "GET" || upper == "HEAD" || upper == "OPTIONS" {
+			if !structuredWireBoundaryVerified(r) {
+				// Structured headers/body carry the same smuggling surface as
+				// raw_wire bytes; ambiguous shapes require a mutation lease.
+				if err := addRequest("AMBIGUOUS", r.URL); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	if toolName == "RawHTTP" {
+		var raw struct {
+			Method          string          `json:"method"`
+			URL             string          `json:"url"`
+			RawWire         string          `json:"raw_wire"`
+			Requests        json.RawMessage `json:"requests"`
+			DesyncProbe     json.RawMessage `json:"desync_probe"`
+			WAFDifferential json.RawMessage `json:"waf_differential"`
+		}
+		if err := json.Unmarshal(input, &raw); err != nil {
+			return action, fmt.Errorf("invalid RawHTTP input: %w", err)
+		}
+		if len(raw.DesyncProbe) > 0 && string(raw.DesyncProbe) != "null" {
+			if len(raw.Requests) > 0 || raw.URL != "" || raw.Method != "" || raw.RawWire != "" ||
+				(len(raw.WAFDifferential) > 0 && string(raw.WAFDifferential) != "null") {
+				return action, fmt.Errorf("RawHTTP must pass either desync_probe or the top-level single/sequence fields, not both")
+			}
+			var dp struct {
+				Carrier  wireRequestShape  `json:"carrier"`
+				Smuggled *wireRequestShape `json:"smuggled"`
+				Follower *wireRequestShape `json:"follower"`
+				Variants []string          `json:"variants"`
+			}
+			if err := json.Unmarshal(raw.DesyncProbe, &dp); err != nil {
+				return action, fmt.Errorf("invalid RawHTTP desync_probe: %w", err)
+			}
+			if strings.TrimSpace(dp.Carrier.URL) == "" {
+				return action, fmt.Errorf("RawHTTP desync_probe carrier URL is missing")
+			}
+			if dp.Smuggled == nil || dp.Follower == nil {
+				return action, fmt.Errorf("RawHTTP desync_probe requires carrier, smuggled and follower")
+			}
+			if len(dp.Variants) > 6 {
+				return action, fmt.Errorf("RawHTTP desync_probe has too many variants")
+			}
+			// A compiled probe embeds arbitrary smuggled request bytes on the
+			// carrier connection; treat it as an ambiguous mutation on carrier.
+			if err := addRequest("AMBIGUOUS", dp.Carrier.URL); err != nil {
+				return action, err
+			}
+			return action, nil
+		}
+		if len(raw.WAFDifferential) > 0 && string(raw.WAFDifferential) != "null" {
+			if len(raw.Requests) > 0 || raw.URL != "" || raw.Method != "" || raw.RawWire != "" {
+				return action, fmt.Errorf("RawHTTP must pass either waf_differential or the top-level single/sequence fields, not both")
+			}
+			var wd struct {
+				BenignBaseline *wireRequestShape `json:"benign_baseline"`
+				BlockedProbe   *wireRequestShape `json:"blocked_probe"`
+				Variants       []string          `json:"variants"`
+			}
+			if err := json.Unmarshal(raw.WAFDifferential, &wd); err != nil {
+				return action, fmt.Errorf("invalid RawHTTP waf_differential: %w", err)
+			}
+			if wd.BenignBaseline == nil || wd.BlockedProbe == nil {
+				return action, fmt.Errorf("RawHTTP waf_differential requires benign_baseline and blocked_probe")
+			}
+			if strings.TrimSpace(wd.BenignBaseline.URL) == "" || strings.TrimSpace(wd.BlockedProbe.URL) == "" {
+				return action, fmt.Errorf("RawHTTP waf_differential baseline/probe URL is missing")
+			}
+			if len(wd.Variants) > 24 {
+				return action, fmt.Errorf("RawHTTP waf_differential has too many variants")
+			}
+			if err := addShape(*wd.BenignBaseline); err != nil {
+				return action, err
+			}
+			if err := addShape(*wd.BlockedProbe); err != nil {
+				return action, err
+			}
+			// Compiled variants can carry bodies and chunked framing; require the
+			// mutation lease on the pinned blocked_probe authority.
+			if err := addRequest("AMBIGUOUS", wd.BlockedProbe.URL); err != nil {
+				return action, err
+			}
+			return action, nil
+		}
+		if len(raw.Requests) > 0 {
+			var list []wireRequestShape
+			if err := json.Unmarshal(raw.Requests, &list); err == nil && len(list) > 0 {
+				if len(list) > 4 {
+					return action, fmt.Errorf("RawHTTP requests must contain 1..4 requests, got %d", len(list))
+				}
+				for _, r := range list {
+					if err := addShape(r); err != nil {
+						return action, err
+					}
+				}
+				return action, nil
+			}
+		}
+		if err := addShape(wireRequestShape{Method: raw.Method, URL: raw.URL, RawWire: raw.RawWire}); err != nil {
+			return action, err
+		}
+		return action, nil
+	}
+	var raw struct {
+		Requests      []wireRequestShape `json:"requests"`
+		Single        *wireRequestShape  `json:"single"`
+		Count         int                `json:"count"`
+		Mode          string             `json:"mode"`
+		Rounds        int                `json:"rounds"`
+		BetweenRounds *wireRequestShape  `json:"between_rounds"`
+	}
+	if err := json.Unmarshal(input, &raw); err != nil {
+		return action, fmt.Errorf("invalid RaceHTTP input: %w", err)
+	}
+	switch strings.TrimSpace(raw.Mode) {
+	case "", "last_byte_h1", "h2_single_packet":
+	default:
+		return action, fmt.Errorf("RaceHTTP has unknown mode %q", raw.Mode)
+	}
+	rounds := raw.Rounds
+	if rounds == 0 {
+		rounds = 1
+	}
+	if rounds < 1 || rounds > 25 {
+		return action, fmt.Errorf("RaceHTTP rounds must be 1..25, got %d", rounds)
+	}
+	if raw.BetweenRounds != nil && rounds < 2 {
+		return action, fmt.Errorf("RaceHTTP between_rounds requires rounds >= 2")
+	}
+	if len(raw.Requests) > 0 && raw.Single != nil {
+		return action, fmt.Errorf("RaceHTTP must pass either requests or single, not both")
+	}
+	perRound := 0
+	if len(raw.Requests) > 0 {
+		if len(raw.Requests) < 2 || len(raw.Requests) > 32 {
+			return action, fmt.Errorf("RaceHTTP requests must contain 2..32 requests, got %d", len(raw.Requests))
+		}
+		for _, r := range raw.Requests {
+			if err := addShape(r); err != nil {
+				return action, err
+			}
+		}
+		perRound = len(raw.Requests)
+	} else {
+		if raw.Single == nil {
+			return action, fmt.Errorf("RaceHTTP requests or single is required")
+		}
+		n := raw.Count
+		if n == 0 {
+			n = 2
+		}
+		if n < 2 || n > 32 {
+			return action, fmt.Errorf("RaceHTTP count must be 2..32, got %d", n)
+		}
+		if err := addShape(*raw.Single); err != nil {
+			return action, err
+		}
+		perRound = n
+	}
+	if raw.BetweenRounds != nil {
+		if strings.TrimSpace(raw.BetweenRounds.URL) == "" && strings.TrimSpace(raw.BetweenRounds.RawWire) == "" {
+			return action, fmt.Errorf("RaceHTTP between_rounds URL is missing")
+		}
+		if err := addShape(*raw.BetweenRounds); err != nil {
+			return action, err
+		}
+	}
+	total := rounds * perRound
+	if raw.BetweenRounds != nil {
+		total += rounds - 1
+	}
+	if total > 256 {
+		return action, fmt.Errorf("RaceHTTP total requests (%d rounds x %d + between) exceed 256", rounds, perRound)
+	}
+	return action, nil
+}
+
+func classifyHTTPActionDetailed(toolName string, input json.RawMessage, renderedText string, explicitMethod string) (statefulAction, error) {
+	if toolName == "RawHTTP" || toolName == "RaceHTTP" {
+		return classifyWireHTTPAction(toolName, input)
+	}
+	hosts, mutating := classifyHTTPActionOther(toolName, input, renderedText, explicitMethod)
+	action := statefulAction{hosts: hosts, mutating: mutating}
+	if mutating {
+		action.mutationHosts = append([]string(nil), hosts...)
+	}
+	return action, nil
+}
+
 // ClassifyHTTPAction extracts target hosts and whether the action performs a
 // mutating HTTP request across WebFetch, Bash/shell tools, and custom tools
-// (including runScriptTool).
+// (including runScriptTool). RawHTTP/RaceHTTP are classified only from their
+// declared URL fields; invalid wire input returns no hosts and mutating=true
+// so legacy callers fail closed.
 func ClassifyHTTPAction(toolName string, input json.RawMessage, renderedText string, explicitMethod string) (hosts []string, mutating bool) {
+	action, err := classifyHTTPActionDetailed(toolName, input, renderedText, explicitMethod)
+	if err != nil {
+		return nil, true
+	}
+	return action.hosts, action.mutating
+}
+
+func classifyHTTPActionOther(toolName string, input json.RawMessage, renderedText string, explicitMethod string) (hosts []string, mutating bool) {
 	seen := map[string]bool{}
 	addHost := func(h string) {
 		h = canonicalHost(h)
@@ -1272,12 +2291,13 @@ func ClassifyHTTPAction(toolName string, input json.RawMessage, renderedText str
 	if text == "" && len(input) > 0 {
 		text = string(input)
 	}
-	mutating = textMatchesMutatingHTTP(text)
+	mutating = textMatchesMutatingHTTP(text) || mutatingThroughExecWrapper(text)
 	return hosts, mutating
 }
 
 // CheckStatefulTool enforces the pre-mutation baseline gate and per-(task, host)
-// mutation lease using the StatefulTargetGuard and StatefulActor on ctx.
+// mutation lease using the StatefulTargetGuard and StatefulActor on ctx. Only
+// hosts with a mutating request need a baseline or a lease.
 func CheckStatefulTool(ctx context.Context, toolName string, input json.RawMessage, renderedText string, explicitMethod string) error {
 	if !StatefulGuardEnabled() {
 		return nil
@@ -1288,21 +2308,50 @@ func CheckStatefulTool(ctx context.Context, toolName string, input json.RawMessa
 		return nil
 	}
 	g.Heartbeat(actor.TaskID, actor.IntentID)
-	hosts, mutating := ClassifyHTTPAction(toolName, input, renderedText, explicitMethod)
-	if len(hosts) == 0 || !mutating {
+	action, err := classifyHTTPActionDetailed(toolName, input, renderedText, explicitMethod)
+	if err != nil {
+		return fmt.Errorf("cannot verify %s request for stateful execution: %w", toolName, err)
+	}
+	if len(action.mutationHosts) == 0 {
 		return nil
 	}
-	for _, h := range hosts {
+	for _, h := range action.mutationHosts {
 		if !g.HasBaseline(actor.TaskID, h) {
 			return fmt.Errorf("pre-mutation baseline required for host %s: perform a read-only GET baseline before mutating state", h)
 		}
 	}
-	if acquired, conflictHost, st := g.AcquireMutationLeasesStatus(actor.TaskID, hosts, actor.IntentID); !acquired {
+	if acquired, conflictHost, st := g.AcquireMutationLeasesStatus(actor.TaskID, action.mutationHosts, actor.IntentID); !acquired {
 		return fmt.Errorf(
 			"mutation lease for host %s is held by intent #%d (held %ds, last heartbeat %ds ago, ttl %ds); "+
 				"call lease_status or wait_for_lease (never sleep in Bash), do read-only work on this host, or report blocked if it remains stuck",
 			conflictHost, st.HolderIntentID, st.AgeSeconds, st.LastHeartbeatAgeSeconds, st.TTLSeconds,
 		)
+	}
+	return nil
+}
+
+// CheckStatefulBaseline enforces only the pre-mutation baseline check. Wire
+// tools use it in the pre-tool hook so a malformed or later rejected call
+// cannot acquire a host lease before the tool validates batch shape and egress;
+// the tool handler runs CheckStatefulTool after validation and acquires leases.
+func CheckStatefulBaseline(ctx context.Context, toolName string, input json.RawMessage, renderedText string, explicitMethod string) error {
+	if !StatefulGuardEnabled() {
+		return nil
+	}
+	g := StatefulGuardFromContext(ctx)
+	actor, ok := StatefulActorFromContext(ctx)
+	if g == nil || !ok {
+		return nil
+	}
+	g.Heartbeat(actor.TaskID, actor.IntentID)
+	action, err := classifyHTTPActionDetailed(toolName, input, renderedText, explicitMethod)
+	if err != nil {
+		return fmt.Errorf("cannot verify %s request for stateful execution: %w", toolName, err)
+	}
+	for _, h := range action.mutationHosts {
+		if !g.HasBaseline(actor.TaskID, h) {
+			return fmt.Errorf("pre-mutation baseline required for host %s: perform a read-only GET baseline before mutating state", h)
+		}
 	}
 	return nil
 }
@@ -1319,11 +2368,11 @@ func RecordStatefulReadOnly(ctx context.Context, toolName string, input json.Raw
 		return
 	}
 	g.Heartbeat(actor.TaskID, actor.IntentID)
-	hosts, mutating := ClassifyHTTPAction(toolName, input, renderedText, explicitMethod)
-	if mutating || len(hosts) == 0 {
+	action, err := classifyHTTPActionDetailed(toolName, input, renderedText, explicitMethod)
+	if err != nil || action.mutating || len(action.hosts) == 0 {
 		return
 	}
-	for _, h := range hosts {
+	for _, h := range action.hosts {
 		g.RecordBaseline(actor.TaskID, h)
 	}
 }

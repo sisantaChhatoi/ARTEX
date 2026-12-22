@@ -83,6 +83,10 @@ type DockerConfig struct {
 	// The worker runs as uid 10001, so it needs this supplementary group to open
 	// the device. 0 adds no group.
 	WorkerKVMGID int
+	// Landlock is the filesystem policy mode handed to artex-exec-wrap:
+	// LandlockEnforce when empty, LandlockRequired to fail closed where the
+	// kernel cannot enforce it, or LandlockOff.
+	Landlock string
 }
 
 // captureRequest is the capture state one exec request asks for.
@@ -102,10 +106,17 @@ const captureCAFile = "ca.pem"
 var captureEnvNames = []string{"SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "GIT_SSL_CAINFO", "NODE_EXTRA_CA_CERTS"}
 
 type taskContainers struct {
-	mcps            map[string]*mcpContainer // protected by cleanupMu
-	mcpEpoch        uint64                   // protected by mu; invalidates calls arriving before pause/delete
-	taskID          string
-	workerID        string
+	mcps     map[string]*mcpContainer // protected by cleanupMu
+	mcpEpoch uint64                   // protected by mu; invalidates calls arriving before pause/delete
+	taskID   string
+	workerID string
+	// workerLandlock is the policy mode the worker container was created with,
+	// from its label (empty for a worker created before the label existed).
+	// workerModeKnown is false for a task tracked without a container of ours
+	// (only tests build that state directly), so the runner does not try to
+	// reconcile a worker it never created.
+	workerLandlock  string
+	workerModeKnown bool
 	proxyID         string
 	proxyAddr       string
 	netName         string
@@ -218,14 +229,15 @@ func NewDockerBackend(cfg DockerConfig) *DockerBackend {
 	if cfg.CaptureNet == "" {
 		cfg.CaptureNet = DefaultCaptureNet
 	}
-	sock := cfg.SocketPath
-	tr := &http.Transport{
-		Proxy: nil,
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			var d net.Dialer
-			return d.DialContext(ctx, "unix", sock)
-		},
+	if cfg.Landlock == "" {
+		cfg.Landlock = LandlockEnforce
 	}
+	sock := cfg.SocketPath
+	dial := func(ctx context.Context, _, _ string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "unix", sock)
+	}
+	tr := &http.Transport{Proxy: nil, DialContext: dial}
 	return &DockerBackend{
 		cfg:   cfg,
 		http:  &http.Client{Transport: tr},
@@ -256,6 +268,81 @@ func (b *DockerBackend) dockerDo(ctx context.Context, method, path string, body 
 	return resp, nil
 }
 
+// dockerExecStart starts an exec on a dedicated, never pooled connection.
+// The daemon hijacks this connection and writes raw worker output on it, so
+// it must not share transport state with pooled Docker API calls or with
+// other execs. Asking for the upgrade makes the daemon answer 101 and hand
+// the raw stream over explicitly; engines that ignore the upgrade answer
+// 200 with the same raw stream, which callers also accept. The caller owns
+// resp.Body and must close it; closing it closes the connection.
+func (b *DockerBackend) dockerExecStart(ctx context.Context, execID string) (*http.Response, error) {
+	raw, err := json.Marshal(map[string]any{"Detach": false, "Tty": false})
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		"http://docker/exec/"+url.PathEscape(execID)+"/start", bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Upgrade", "tcp")
+	// Do not set req.Close: it adds "Connection: close" next to the upgrade.
+	// Docker Engine 29 answers 101 with "Connection: close" instead of "Upgrade"
+	// (leaving Go with http.NoBody and lost output), and proxied sockets such as
+	// OrbStack honor it by cutting the stream right after 101 before the command
+	// starts. DisableKeepAlives below keeps the connection unpooled without that
+	// header for an upgrade request.
+	// Clone the pooled transport with keep-alives off, so this connection is
+	// dialed fresh, never pooled, and never handed to another call. Go does
+	// not add "Connection: close" to an upgrade request.
+	client := b.http
+	if tr, ok := b.http.Transport.(*http.Transport); ok {
+		clone := tr.Clone()
+		clone.DisableKeepAlives = true
+		client = &http.Client{Transport: clone}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrDockerUnavailable, err)
+	}
+	// A 101 that Go did not treat as a protocol switch has an empty body, so
+	// reading it would report an exec with no output that ended at once.
+	// Refuse it: a switched connection is the only body that is also a writer.
+	if resp.StatusCode == http.StatusSwitchingProtocols {
+		if _, ok := resp.Body.(io.Writer); !ok {
+			_ = resp.Body.Close()
+			return nil, fmt.Errorf("%w: exec start answered 101 without a protocol switch (Connection: %q, Upgrade: %q)",
+				ErrDockerUnavailable, resp.Header.Get("Connection"), resp.Header.Get("Upgrade"))
+		}
+	}
+	// After a 101 upgrade the transport no longer watches ctx for us, and a
+	// stalled stream must still die with the exec deadline or caller cancel.
+	body := &stopOnCloseBody{ReadCloser: resp.Body}
+	body.stop = context.AfterFunc(ctx, func() { _ = body.ReadCloser.Close() })
+	resp.Body = body
+	return resp, nil
+}
+
+type stopOnCloseBody struct {
+	io.ReadCloser
+	stop func() bool
+}
+
+func (s *stopOnCloseBody) Close() error {
+	s.stop()
+	return s.ReadCloser.Close()
+}
+
+// drainClose reads a bounded remainder and closes resp.Body, so a pooled
+// connection returns clean instead of being held open until the caller
+// returns. Exec create and inspect bodies are small JSON documents.
+func drainClose(resp *http.Response) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	_ = resp.Body.Close()
+}
+
 // Ping verifies the Docker daemon is reachable.
 func (b *DockerBackend) Ping(ctx context.Context) error {
 	resp, err := b.dockerDo(ctx, http.MethodGet, "/_ping", nil)
@@ -282,6 +369,14 @@ func (b *DockerBackend) tmpfsOwner(ctx context.Context) string {
 		return "U"
 	}
 	return fmt.Sprintf("uid=%d,gid=%d", WorkerUID, WorkerGID)
+}
+
+// LandlockMode reports the worker filesystem policy mode this backend uses.
+func (b *DockerBackend) LandlockMode() string {
+	if b.cfg.Landlock == "" {
+		return LandlockEnforce
+	}
+	return b.cfg.Landlock
 }
 
 // WorkerCount returns the number of tracked task workers.
@@ -346,6 +441,8 @@ func (b *DockerBackend) Recover(ctx context.Context) (int, error) {
 			tc.workerID = c.ID
 			tc.workerCapture = c.Labels[labelCaptureCA] == "1"
 			tc.workerRecovered = true
+			tc.workerLandlock = c.Labels[LabelLandlock]
+			tc.workerModeKnown = true
 		case ComponentProxy:
 			// Its scope and never-list are not known here, and a runner update
 			// may have changed them: remove it. ensureTask starts a new one at
@@ -1135,12 +1232,14 @@ func (b *DockerBackend) writeCaptureCA(taskID, pem string) error {
 // captureExecEnv is req.Env for the exec: with capture on, the panel's CA
 // variables (paths on the panel, not in the worker) are replaced by the
 // worker's capture CA when the proxy is chained, and dropped when it is not.
-// Without capture the env is unchanged.
-func captureExecEnv(env map[string]string, capture, chained, mounted bool) map[string]string {
+// When chained and callToken is set, the runner also injects per-exec proxy
+// URLs carrying CallTokenUser:callToken so the egress proxy attributes only
+// this Bash call's traffic. Without capture the env is unchanged.
+func captureExecEnv(env map[string]string, capture, chained, mounted bool, proxyHost, callToken string) map[string]string {
 	if !capture {
 		return env
 	}
-	out := make(map[string]string, len(env)+len(captureEnvNames))
+	out := make(map[string]string, len(env)+len(captureEnvNames)+4)
 	for k, v := range env {
 		out[k] = v
 	}
@@ -1149,6 +1248,13 @@ func captureExecEnv(env map[string]string, capture, chained, mounted bool) map[s
 		if chained && mounted {
 			out[k] = WorkerCaptureDir + "/" + captureCAFile
 		}
+	}
+	if chained && proxyHost != "" && isValidHexToken(callToken) {
+		proxyURL := fmt.Sprintf("http://%s:%s@%s", CallTokenUser, callToken, net.JoinHostPort(proxyHost, strconv.Itoa(DefaultProxyPort)))
+		out["HTTP_PROXY"] = proxyURL
+		out["HTTPS_PROXY"] = proxyURL
+		out["http_proxy"] = proxyURL
+		out["https_proxy"] = proxyURL
 	}
 	return out
 }
@@ -1304,6 +1410,21 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 		tc.workerID = ""
 		tc.workerExtraHosts = ""
 		tc.workerRecovered = false
+	}
+	// The policy mode is part of the worker's contract. A worker created under
+	// another mode - including one created before this runner recorded the mode,
+	// or the earlier of two runner restarts - may hold background processes and
+	// interactive tmux sessions the current mode would not allow, and its image
+	// may even predate the policy flag. Replace it; /workspace survives.
+	if tc.workerID != "" && tc.workerModeKnown && tc.workerLandlock != b.LandlockMode() {
+		log.Printf("[runner] task %s: replacing worker %s created with landlock=%q for configured %q", taskID, tc.workerID, tc.workerLandlock, b.LandlockMode())
+		if err := b.removeContainer(ctx, tc.workerID); err != nil {
+			return nil, err
+		}
+		tc.workerID = ""
+		tc.workerExtraHosts = ""
+		tc.workerRecovered = false
+		tc.workerLandlock = ""
 	}
 
 	if tc.scopeHash == sh && tc.proxyExtraHosts == extraHostsHash {
@@ -1505,6 +1626,7 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 				LabelTask:      taskID,
 				LabelComponent: ComponentWorker,
 				LabelManagedBy: ManagedByRunner,
+				LabelLandlock:  b.LandlockMode(),
 			},
 			"HostConfig": map[string]any{
 				"ReadonlyRootfs": true,
@@ -1564,6 +1686,8 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 		tc.workerCapture = withCapture
 		tc.workerExtraHosts = extraHostsHash
 		tc.workerRecovered = false
+		tc.workerLandlock = b.LandlockMode()
+		tc.workerModeKnown = true
 	}
 
 	return tc, nil
@@ -1648,18 +1772,35 @@ func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest
 	}
 	tc.cleanupMu.Lock()
 	workerID := tc.workerID
+	workerCapture := tc.workerCapture
 	proxyHosts := []string{ProxyName(taskID)}
 	if tc.proxyAddr != "" {
 		proxyHosts = append(proxyHosts, tc.proxyAddr)
 	}
 	tc.cleanupMu.Unlock()
-	req.Env = captureExecEnv(req.Env, capture, chained, tc.workerCapture)
+	callToken := ""
+	if req.Capture != nil {
+		callToken = req.Capture.CallToken
+	}
+	req.Env = captureExecEnv(req.Env, capture, chained, workerCapture, ProxyName(taskID), callToken)
 	if workerID == "" {
 		return ExecResponse{}, fmt.Errorf("%w: task %s worker was removed", ErrNotFound, taskID)
 	}
 
-	resp, err := b.execContainer(ctx, workerID, req, func(ctx context.Context) error { return b.removeExecWorker(ctx, tc, workerID) })
+	// The worker always asks for a policy; MCP containers below pass "" instead,
+	// which keeps the argv an administrator's older MCP image was built for.
+	replaced := false
+	resp, err := b.execContainer(ctx, workerID, req, func(ctx context.Context) error {
+		gone, err := b.removeExecWorker(ctx, tc, workerID)
+		replaced = replaced || gone
+		return err
+	}, b.LandlockMode())
 	resp.ProxyHosts = proxyHosts
+	if err != nil && replaced && ctx.Err() == nil {
+		// This command did not fail on its own and the runner is not broken:
+		// the cleanup of another command had already removed the worker.
+		err = fmt.Errorf("%w: %w", ErrWorkerReplaced, err)
+	}
 	return resp, err
 }
 
@@ -1684,18 +1825,13 @@ func (b *DockerBackend) containerAddr(ctx context.Context, id, netName string) s
 	return info.NetworkSettings.Networks[netName].IPAddress
 }
 
-func (b *DockerBackend) execContainer(ctx context.Context, workerID string, req ExecRequest, cleanup func(context.Context) error) (ExecResponse, error) {
+// execContainer runs one command in a container. landlockMode is the filesystem
+// policy mode for this call; the empty string omits the flag entirely, which is
+// what an MCP container gets: those images are administrator-supplied, may
+// contain a wrapper that predates the flag, and are outside the worker policy.
+func (b *DockerBackend) execContainer(ctx context.Context, workerID string, req ExecRequest, cleanup func(context.Context) error, landlockMode string) (ExecResponse, error) {
 	start := time.Now()
-	// Wrap argv with artex-exec-wrap so every exec gets its own process group,
-	// enforces timeout_ms (SIGTERM group -> 5s -> SIGKILL -> exit 124) without
-	// relying on any agent-writable state.
-	wrappedArgv := make([]string, 0, len(req.Argv)+4)
-	wrappedArgv = append(wrappedArgv,
-		"/usr/local/bin/artex-exec-wrap",
-		strconv.Itoa(req.TimeoutMS),
-		"--",
-	)
-	wrappedArgv = append(wrappedArgv, req.Argv...)
+	wrappedArgv := wrappedExecArgv(req, landlockMode)
 
 	envList := make([]string, 0, len(req.Env))
 	for k, v := range req.Env {
@@ -1715,16 +1851,18 @@ func (b *DockerBackend) execContainer(ctx context.Context, workerID string, req 
 	if err != nil {
 		return ExecResponse{}, err
 	}
-	defer createResp.Body.Close()
 	if createResp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(createResp.Body, 4096))
+		drainClose(createResp)
 		return ExecResponse{}, fmt.Errorf("create exec: HTTP %d: %s", createResp.StatusCode, string(raw))
 	}
 	var created struct {
 		ID string `json:"Id"`
 	}
-	if err := json.NewDecoder(createResp.Body).Decode(&created); err != nil {
-		return ExecResponse{}, err
+	decodeErr := json.NewDecoder(createResp.Body).Decode(&created)
+	drainClose(createResp)
+	if decodeErr != nil {
+		return ExecResponse{}, decodeErr
 	}
 
 	// Give the HTTP start stream a small buffer over timeout_ms (5s SIGKILL grace + 5s slack).
@@ -1745,38 +1883,92 @@ func (b *DockerBackend) execContainer(ctx context.Context, workerID string, req 
 	}
 
 	execStart := time.Now()
-	startResp, err := b.dockerDo(execCtx, http.MethodPost, "/exec/"+url.PathEscape(created.ID)+"/start", map[string]any{
-		"Detach": false,
-		"Tty":    false,
-	})
+	startResp, err := b.dockerExecStart(execCtx, created.ID)
 	if err != nil {
 		return interrupted(err, ExecResponse{})
 	}
-	defer startResp.Body.Close()
-	if startResp.StatusCode >= 300 {
+	if startResp.StatusCode != http.StatusOK && startResp.StatusCode != http.StatusSwitchingProtocols {
+		_ = startResp.Body.Close()
 		return ExecResponse{}, errors.Join(fmt.Errorf("start exec: HTTP %d", startResp.StatusCode), cleanup(ctx))
 	}
 
 	stdout, stderr, truncated, streamErr := demuxDockerStream(startResp.Body, MaxOutputBytes)
+	_ = startResp.Body.Close()
 	if err := errors.Join(streamErr, execCtx.Err()); err != nil {
 		return interrupted(err, ExecResponse{Stdout: stdout, Stderr: stderr, Truncated: truncated})
 	}
 
-	ic, cancelInspect := cleanupContext(ctx)
-	defer cancelInspect()
-	inspectResp, err := b.dockerDo(ic, http.MethodGet, "/exec/"+url.PathEscape(created.ID)+"/json", nil)
-	if err != nil {
-		return ExecResponse{}, errors.Join(err, cleanup(ctx))
-	}
-	defer inspectResp.Body.Close()
 	var ins struct {
 		ExitCode *int  `json:"ExitCode"`
 		Running  *bool `json:"Running"`
 	}
-	decodeErr := json.NewDecoder(inspectResp.Body).Decode(&ins)
-	completed := ins.ExitCode != nil && ins.Running != nil && !*ins.Running
-	if decodeErr != nil || inspectResp.StatusCode != http.StatusOK || !completed {
-		return ExecResponse{}, errors.Join(fmt.Errorf("cannot prove exec completed (HTTP %d): %v", inspectResp.StatusCode, decodeErr), cleanup(ctx))
+	// The stream can end before the exec process exits: the command can close
+	// its stdout and stderr and keep running, and the daemon records the exit
+	// a moment after the stream closes. While Docker says Running=true, wait
+	// for the final state until the exec deadline, because the command may
+	// still run until then. Completion stays strict: Docker must report
+	// Running=false and an ExitCode. Any other answer fails closed at once.
+	var lastStatus int
+	var followUpCtxErr error
+	completed, stillRunning := false, false
+	delay := 5 * time.Millisecond
+	for attempt := 0; ; attempt++ {
+		// stillRunning reflects only this iteration. A later poll that reports
+		// Running=false (or omits Running) must not inherit a true from an
+		// earlier Running=true poll, or the wait would report "still running"
+		// after the command had in fact stopped.
+		stillRunning = false
+		// The first inspect uses a detached context, so a caller cancel cannot
+		// hide the final state. Follow-up polls (the command was still running)
+		// are bounded by execCtx, so a stalled /exec/<id>/json cannot extend
+		// teardown past the exec deadline. The cancel is reported after the loop.
+		var ic context.Context
+		var cancelInspect context.CancelFunc
+		if attempt == 0 {
+			ic, cancelInspect = cleanupContext(ctx)
+		} else {
+			ic, cancelInspect = context.WithTimeout(execCtx, cleanupTimeout)
+		}
+		inspectResp, err := b.dockerDo(ic, http.MethodGet, "/exec/"+url.PathEscape(created.ID)+"/json", nil)
+		if err != nil {
+			cancelInspect()
+			if attempt > 0 {
+				return ExecResponse{}, errors.Join(err, execCtx.Err(), cleanup(ctx))
+			}
+			return ExecResponse{}, errors.Join(err, cleanup(ctx))
+		}
+		ins.ExitCode, ins.Running = nil, nil
+		decodeErr = json.NewDecoder(inspectResp.Body).Decode(&ins)
+		lastStatus = inspectResp.StatusCode
+		drainClose(inspectResp)
+		cancelInspect()
+		if decodeErr != nil || lastStatus != http.StatusOK || ins.Running == nil {
+			if attempt > 0 && decodeErr != nil {
+				followUpCtxErr = execCtx.Err()
+			}
+			break
+		}
+		if !*ins.Running {
+			completed = ins.ExitCode != nil
+			break
+		}
+		stillRunning = true
+		select {
+		case <-execCtx.Done():
+		case <-time.After(delay):
+			delay = min(delay*2, 250*time.Millisecond)
+			continue
+		}
+		break
+	}
+	if decodeErr != nil || lastStatus != http.StatusOK || !completed {
+		cause := fmt.Errorf("cannot prove exec completed (HTTP %d): %v", lastStatus, decodeErr)
+		if stillRunning && execCtx.Err() != nil {
+			cause = fmt.Errorf("cannot prove exec completed: still running when the wait ended: %w", execCtx.Err())
+		} else if followUpCtxErr != nil {
+			cause = errors.Join(cause, followUpCtxErr)
+		}
+		return ExecResponse{}, errors.Join(cause, cleanup(ctx))
 	}
 
 	exitCode := *ins.ExitCode
@@ -1795,29 +1987,74 @@ func (b *DockerBackend) execContainer(ctx context.Context, workerID string, req 
 			return ExecResponse{}, err
 		}
 	}
-	return ExecResponse{
+	return ApplyLandlockHint(ExecResponse{
 		ExitCode:   exitCode,
 		Stdout:     stdout,
 		Stderr:     stderr,
 		Truncated:  truncated,
 		TimedOut:   timedOut,
 		DurationMS: time.Since(start).Milliseconds(),
-	}, nil
+	}, landlockMode), nil
+}
+
+// wrappedExecArgv is the argv artex-runner hands to the exec API: the wrapper
+// (process group, timeout kill, no shell interpolation) and the command. An
+// empty landlockMode omits the policy flag, which is what an administrator's
+// MCP image, built against an older wrapper, keeps working with.
+func wrappedExecArgv(req ExecRequest, landlockMode string) []string {
+	argv := make([]string, 0, len(req.Argv)+6+len(req.PathGrants))
+	argv = append(argv, "/usr/local/bin/artex-exec-wrap")
+	if landlockMode != "" {
+		argv = append(argv, landlockExecFlag(landlockMode))
+		argv = append(argv, pathGrantArgs(req.PathGrants)...)
+	}
+	if req.ExecID != "" {
+		argv = append(argv, "--exec-id="+req.ExecID)
+	}
+	argv = append(argv, strconv.Itoa(req.TimeoutMS), "--")
+	return append(argv, req.Argv...)
+}
+
+// pathGrantArgs renders validated grants as wrapper flags. An invalid grant is
+// dropped rather than forwarded: ValidateExecRequest already rejected it, and
+// the wrapper validates again.
+func pathGrantArgs(grants []PathGrant) []string {
+	out := make([]string, 0, len(grants))
+	for _, g := range grants {
+		rule, err := g.LandlockRule()
+		if err != nil {
+			continue
+		}
+		switch g.Access {
+		case PathGrantRead:
+			out = append(out, "--allow-read="+rule.Path)
+		case PathGrantWrite:
+			out = append(out, "--allow-write="+rule.Path)
+		}
+	}
+	return out
 }
 
 // removeExecWorker removes the exact container that ran this exec. A timeout
 // also terminates sibling execs in that task, while preserving /workspace.
 // Never remove a replacement worker, or forget a failed cleanup.
-func (b *DockerBackend) removeExecWorker(ctx context.Context, tc *taskContainers, workerID string) error {
+//
+// alreadyGone reports that this container was no longer the task's worker when
+// the cleanup got its turn: another cleanup had removed it first, which is what
+// ended this exec.
+func (b *DockerBackend) removeExecWorker(ctx context.Context, tc *taskContainers, workerID string) (alreadyGone bool, err error) {
 	tc.cleanupMu.Lock()
 	defer tc.cleanupMu.Unlock()
+	b.mu.Lock()
+	alreadyGone = b.tasks[tc.taskID] != tc || tc.workerID != workerID
+	b.mu.Unlock()
 	cctx, cancel := cleanupContext(ctx)
 	defer cancel()
 	if err := b.removeContainer(cctx, workerID); err != nil {
-		return fmt.Errorf("exec cleanup for task %s: %w", tc.taskID, err)
+		return alreadyGone, fmt.Errorf("exec cleanup for task %s: %w", tc.taskID, err)
 	}
 	b.clearWorkerID(tc, workerID)
-	return nil
+	return alreadyGone, nil
 }
 
 // Kill terminates EVERY uid-10001 process inside the task's worker container
@@ -1888,71 +2125,104 @@ func (b *DockerBackend) clearWorkerID(tc *taskContainers, workerID string) {
 	b.mu.Unlock()
 }
 
+// CancelExec stops only the single command matching execID inside the task's
+// existing worker container without removing the container or affecting
+// sibling execs.
+func (b *DockerBackend) CancelExec(ctx context.Context, taskID, execID string) error {
+	if err := ValidateTaskID(taskID); err != nil {
+		return err
+	}
+	if err := ValidateExecID(execID); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	tc := b.tasks[taskID]
+	b.mu.Unlock()
+	if tc == nil {
+		return fmt.Errorf("%w: task %s", ErrNotFound, taskID)
+	}
+	tc.cleanupMu.Lock()
+	workerID := tc.workerID
+	tc.cleanupMu.Unlock()
+	if workerID == "" {
+		return fmt.Errorf("%w: task %s worker not running", ErrNotFound, taskID)
+	}
+	return b.runWorkerWrapCmd(ctx, workerID, []string{"/usr/local/bin/artex-exec-wrap", "--kill-exec", execID}, "kill-exec")
+}
+
 func (b *DockerBackend) killWorkerByProcScan(ctx context.Context, workerID string) error {
+	return b.runWorkerWrapCmd(ctx, workerID, []string{"/usr/local/bin/artex-exec-wrap", "--kill-uid", strconv.Itoa(WorkerUID)}, "kill-uid")
+}
+
+func (b *DockerBackend) runWorkerWrapCmd(ctx context.Context, workerID string, cmd []string, label string) error {
 	resp, err := b.dockerDo(ctx, http.MethodPost, "/containers/"+url.PathEscape(workerID)+"/exec", map[string]any{
 		"AttachStdout": true,
 		"AttachStderr": true,
 		"Tty":          false,
 		"User":         fmt.Sprintf("%d:%d", WorkerUID, WorkerGID),
-		"Cmd":          []string{"/usr/local/bin/artex-exec-wrap", "--kill-uid", strconv.Itoa(WorkerUID)},
+		"Cmd":          cmd,
 	})
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
+		drainClose(resp)
 		return fmt.Errorf("%w: worker %s gone", ErrNotFound, workerID)
 	}
 	if resp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("kill exec create: HTTP %d: %s", resp.StatusCode, string(raw))
+		drainClose(resp)
+		return fmt.Errorf("%s exec create: HTTP %d: %s", label, resp.StatusCode, string(raw))
 	}
 	var created struct {
 		ID string `json:"Id"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&created); err != nil {
-		return err
+	decodeErr := json.NewDecoder(resp.Body).Decode(&created)
+	drainClose(resp)
+	if decodeErr != nil {
+		return decodeErr
 	}
 	if created.ID == "" {
-		return fmt.Errorf("kill exec create returned an empty ID")
+		return fmt.Errorf("%s exec create returned an empty ID", label)
 	}
 	kctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	sresp, err := b.dockerDo(kctx, http.MethodPost, "/exec/"+url.PathEscape(created.ID)+"/start", map[string]any{
-		"Detach": false,
-		"Tty":    false,
-	})
+	sresp, err := b.dockerExecStart(kctx, created.ID)
 	if err != nil {
 		return err
 	}
-	defer sresp.Body.Close()
-	if sresp.StatusCode != http.StatusOK {
-		return fmt.Errorf("start kill exec: HTTP %d", sresp.StatusCode)
+	if sresp.StatusCode != http.StatusOK && sresp.StatusCode != http.StatusSwitchingProtocols {
+		_ = sresp.Body.Close()
+		return fmt.Errorf("start %s exec: HTTP %d", label, sresp.StatusCode)
 	}
-	if _, err := io.Copy(io.Discard, sresp.Body); err != nil {
-		return fmt.Errorf("read kill exec output: %w", err)
+	_, copyErr := io.Copy(io.Discard, sresp.Body)
+	_ = sresp.Body.Close()
+	if copyErr != nil {
+		return fmt.Errorf("read %s exec output: %w", label, copyErr)
 	}
 
 	insResp, err := b.dockerDo(kctx, http.MethodGet, "/exec/"+url.PathEscape(created.ID)+"/json", nil)
 	if err != nil {
 		return err
 	}
-	defer insResp.Body.Close()
 	if insResp.StatusCode != http.StatusOK {
-		return fmt.Errorf("inspect kill exec: HTTP %d", insResp.StatusCode)
+		drainClose(insResp)
+		return fmt.Errorf("inspect %s exec: HTTP %d", label, insResp.StatusCode)
 	}
 	var ins struct {
 		Running  *bool
 		ExitCode *int `json:"ExitCode"`
 	}
-	if err := json.NewDecoder(insResp.Body).Decode(&ins); err != nil {
-		return err
+	decodeErr = json.NewDecoder(insResp.Body).Decode(&ins)
+	drainClose(insResp)
+	if decodeErr != nil {
+		return decodeErr
 	}
 	if ins.Running == nil || *ins.Running || ins.ExitCode == nil {
-		return fmt.Errorf("cannot prove kill-uid completed")
+		return fmt.Errorf("cannot prove %s completed", label)
 	}
 	if *ins.ExitCode != 0 {
-		return fmt.Errorf("kill-uid exited %d", *ins.ExitCode)
+		return fmt.Errorf("%s exited %d", label, *ins.ExitCode)
 	}
 	return nil
 }

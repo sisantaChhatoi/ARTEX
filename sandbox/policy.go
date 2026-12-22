@@ -160,6 +160,9 @@ type EgressPolicy struct {
 
 	domainSet    map[string]struct{}
 	domainSetLen int
+	// exactSet is hosts approved as that name only. A suffix entry in Domains
+	// still allows its children; an exact entry does not.
+	exactSet map[string]struct{}
 	// Reload is panel-owned. The container proxy receives an immutable policy.
 	Reload func(context.Context) (*EgressPolicy, error)
 
@@ -187,6 +190,35 @@ func IsNeverAllowedIP(addr netip.Addr) bool {
 	return false
 }
 
+// IsNeverAllowedPrefix reports whether pfx overlaps any common runner hard-deny
+// prefix (loopback, link-local, metadata, management overlays, or NAT64 forms
+// of default-denied IPv4 ranges). Automatic scope promotion refuses any prefix
+// that matches here so Turbo mode can never widen egress into hard-denied space.
+func IsNeverAllowedPrefix(pfx netip.Prefix) bool {
+	if !pfx.IsValid() {
+		return true
+	}
+	pfx = unmapDenyPrefix(pfx).Masked()
+	for _, raw := range neverCIDRs {
+		if pfx.Overlaps(netip.MustParsePrefix(raw)) {
+			return true
+		}
+	}
+	if pfx.Overlaps(nat64WKP) {
+		if pfx.Bits() < 96 {
+			return true
+		}
+		b := pfx.Addr().As16()
+		v4 := netip.PrefixFrom(netip.AddrFrom4([4]byte(b[12:])), pfx.Bits()-96).Masked()
+		for _, d := range defaultDeniedPrefixes {
+			if d.Addr().Is4() && v4.Overlaps(d) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // HostInScope checks a declaration without DNS. Runtime address checks still apply.
 func (p *EgressPolicy) HostInScope(host string) bool {
 	if addr, err := netip.ParseAddr(host); err == nil {
@@ -210,7 +242,7 @@ type DenyRule struct {
 	Pattern string `json:"pattern"`
 }
 
-// NewEgressPolicy parses comma-separated domain suffixes and IP/CIDR entries.
+// NewEgressPolicy parses domain suffixes, exact hosts (a leading "=") and IP/CIDR entries.
 func NewEgressPolicy(taskID string, domains, cidrs []string, logger *EgressLogger) (*EgressPolicy, error) {
 	p := &EgressPolicy{
 		TaskID: taskID,
@@ -222,13 +254,31 @@ func NewEgressPolicy(taskID string, domains, cidrs []string, logger *EgressLogge
 	}
 	for _, d := range domains {
 		d = strings.ToLower(strings.TrimSpace(d))
+		// A leading "=" is one exact host. It must not join the suffix set:
+		// approving a.example.test would otherwise allow every name under it.
+		exact := false
+		if strings.HasPrefix(d, "=") {
+			exact = true
+			d = strings.TrimPrefix(d, "=")
+			if d == "" || strings.Contains(d, "=") || strings.HasPrefix(d, "*.") || strings.HasPrefix(d, ".") {
+				continue
+			}
+		}
 		d = strings.TrimPrefix(d, "*.")
 		d = strings.TrimPrefix(d, ".")
 		d = strings.TrimSuffix(d, ".")
-		if d != "" {
-			p.Domains = append(p.Domains, d)
-			p.domainSet[d] = struct{}{}
+		if d == "" {
+			continue
 		}
+		if exact {
+			if p.exactSet == nil {
+				p.exactSet = map[string]struct{}{}
+			}
+			p.exactSet[d] = struct{}{}
+			continue
+		}
+		p.Domains = append(p.Domains, d)
+		p.domainSet[d] = struct{}{}
 	}
 	p.domainSetLen = len(p.Domains)
 	if len(cidrs) > 0 {
@@ -480,6 +530,9 @@ func (p *EgressPolicy) domainAllowed(host string) bool {
 	if h == "" {
 		return false
 	}
+	if _, ok := p.exactSet[h]; ok {
+		return true
+	}
 	if p.domainSet != nil && len(p.Domains) == p.domainSetLen {
 		for rem := h; ; {
 			if _, ok := p.domainSet[rem]; ok {
@@ -651,6 +704,13 @@ var ErrEgressUpstream = errors.New("upstream connection failed")
 const (
 	EgressDecisionResolveFailed = "resolve_failed"
 	EgressDecisionError         = "error"
+	// EgressDecisionCancelled records a client-side cancellation/timeout of a
+	// request or tunnel, not an upstream target failure. Target health ignores it.
+	EgressDecisionCancelled = "cancelled"
+	// EgressDecisionCaptureError records a failure of the recording-proxy capture
+	// hop (dial or CONNECT handshake), not of the target behind it. The failure
+	// stays visible in the audit log; target health ignores it.
+	EgressDecisionCaptureError = "capture_error"
 )
 
 func (p *EgressPolicy) resolve(ctx context.Context, host string) ([]netip.Addr, error) {
@@ -841,7 +901,11 @@ func (p *EgressPolicy) dialPinnedAddr(ctx context.Context, host string, port int
 	}
 	conn, err := dialFn(ctx, "tcp", target)
 	if err != nil {
-		p.logDecision(host, port, addr.String(), protocol, EgressDecisionError, 0)
+		decision := EgressDecisionError
+		if errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, context.Canceled) {
+			decision = EgressDecisionCancelled
+		}
+		p.logDecision(host, port, addr.String(), protocol, decision, 0)
 		return nil, fmt.Errorf("egress: %w to %s: %w", ErrEgressUpstream, target, err)
 	}
 	return conn, nil
